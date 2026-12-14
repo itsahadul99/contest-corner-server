@@ -41,3 +41,13 @@ The server logs `Contest Corner server is running on port: 5000` once it starts 
 - Roles: `user`, `creator`, `admin`. Only admins may change a user's role/status, approve/reject contests, and view/delete everything. Creators manage **their own** contests; participants see only their own payments/win-history. Blocked users are refused on write endpoints.
 - Entry fees are computed **server-side** from the stored contest (`POST /create-payment-intent`), and `POST /payments` verifies the Stripe PaymentIntent before recording a registration. A user can register for a contest only once (unique index on `participantEmail + contestId`). Contests with `entryFee ≤ 0` are free and skip Stripe.
 - `npm run lint` only syntax-checks `index.js` (no test suite is set up).
+
+## Newer endpoints
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| GET | `/contests?page&size&value&q&fee=free\|paid&open=true&sort=newest\|popular\|prize\|deadline` | public | Filtered, sorted, paginated contest list |
+| GET | `/saved/ids`, `/saved` | user | Ids of / full saved (bookmarked) contests |
+| PUT, DELETE | `/saved/:contestId` | user | Save / unsave a contest |
+| GET | `/stats` | user | Dashboard stats shaped by the caller's role (user, creator, admin) |
+| POST | `/subscribe` | public | Newsletter signup (idempotent per email) |

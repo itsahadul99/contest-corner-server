@@ -32,6 +32,9 @@ const toObjectId = (id, label = 'id') => {
 
 const verifyTokenAsync = promisify(jwt.verify)
 
+// Escape user input before building a RegExp (prevents ReDoS / bad patterns).
+const escapeRegex = str => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
 // middleware
 const corsOptions = {
     origin: ['http://localhost:5173', 'https://contest-corner.web.app', 'https://contest-corner.firebaseapp.com'],
@@ -64,12 +67,18 @@ async function run() {
         const contestsCollection = client.db('contestCornerDB').collection('contests');
         const paymentsCollection = client.db('contestCornerDB').collection('payments')
         const taskSubmitsCollection = client.db('contestCornerDB').collection('taskSubmits')
+        const savedCollection = client.db('contestCornerDB').collection('saved')
+        const subscribersCollection = client.db('contestCornerDB').collection('subscribers')
 
         // Best-effort uniqueness so one user cannot register twice for a
         // contest. Ignored when the index already exists (old duplicate data).
         try {
             await paymentsCollection.createIndex({ participantEmail: 1, contestId: 1 }, { unique: true, background: true })
         } catch (_) { /* index already present or duplicates exist — runtime guard still applies */ }
+
+        try {
+            await savedCollection.createIndex({ email: 1, contestId: 1 }, { unique: true, background: true })
+        } catch (_) { /* already present */ }
 
         // -------------------------------------------------------------------
         // Auth middleware
@@ -227,9 +236,24 @@ async function run() {
             const page = Math.max(parseInt(req.query.page) || 0, 0)
             const size = Math.min(Math.max(parseInt(req.query.size) || 9, 1), 50)
             const filter = { status: 'Accepted' }
-            if (value) filter.tags = { $regex: new RegExp(value, 'i') }
+            if (value) filter.tags = { $regex: new RegExp(escapeRegex(value), 'i') }
+            if (req.query.q) filter.contestName = { $regex: new RegExp(escapeRegex(String(req.query.q)), 'i') }
+            if (req.query.fee === 'free') filter.entryFee = { $lte: 0 }
+            if (req.query.fee === 'paid') filter.entryFee = { $gt: 0 }
+            // open = deadline still in the future and no winner declared yet
+            if (req.query.open === 'true') {
+                filter.deadline = { $gt: new Date().toISOString() }
+                filter.contestResult = { $ne: 'Declared Winner' }
+            }
+            const sorts = {
+                newest: { _id: -1 },
+                popular: { participation: -1, _id: -1 },
+                prize: { prize: -1, _id: -1 },
+                deadline: { deadline: 1, _id: -1 },
+            }
+            const sort = sorts[req.query.sort] || sorts.newest
             const [data, totalCount] = await Promise.all([
-                contestsCollection.find(filter).sort({ _id: -1 }).skip(page * size).limit(size).toArray(),
+                contestsCollection.find(filter).sort(sort).skip(page * size).limit(size).toArray(),
                 contestsCollection.countDocuments(filter),
             ])
             res.send({ data, totalCount })
@@ -239,7 +263,7 @@ async function run() {
         app.get('/contests/search', asyncHandler(async (req, res) => {
             const value = req.query.value || ''
             const filter = { status: 'Accepted' }
-            if (value) filter.tags = { $regex: new RegExp(value, 'i') }
+            if (value) filter.tags = { $regex: new RegExp(escapeRegex(value), 'i') }
             const data = await contestsCollection.find(filter).sort({ participation: -1 }).limit(30).toArray()
             res.send(data)
         }))
@@ -681,6 +705,108 @@ async function run() {
                 })
             )
             res.send(enriched)
+        }))
+
+        // -------------------------------------------------------------------
+        // Saved (bookmarked) contests
+        // -------------------------------------------------------------------
+
+        // Ids only — cheap enough to load once and drive every bookmark icon.
+        app.get('/saved/ids', verifyToken, asyncHandler(async (req, res) => {
+            const rows = await savedCollection.find({ email: req.dbUser.email }).project({ contestId: 1, _id: 0 }).toArray()
+            res.send(rows.map(r => r.contestId))
+        }))
+
+        // Full contest documents for the "Saved" page, newest save first.
+        app.get('/saved', verifyToken, asyncHandler(async (req, res) => {
+            const rows = await savedCollection.find({ email: req.dbUser.email }).sort({ createdAt: -1 }).toArray()
+            const ids = rows.filter(r => ObjectId.isValid(r.contestId)).map(r => new ObjectId(r.contestId))
+            const contests = await contestsCollection.find({ _id: { $in: ids } }).toArray()
+            const byId = new Map(contests.map(c => [String(c._id), c]))
+            res.send(rows.map(r => byId.get(r.contestId)).filter(Boolean))
+        }))
+
+        app.put('/saved/:contestId', verifyToken, asyncHandler(async (req, res) => {
+            const contestId = String(toObjectId(req.params.contestId, 'contest id'))
+            const exists = await contestsCollection.countDocuments({ _id: new ObjectId(contestId) })
+            if (!exists) return res.status(404).send({ message: 'Contest not found' })
+            await savedCollection.updateOne(
+                { email: req.dbUser.email, contestId },
+                { $setOnInsert: { createdAt: new Date() } },
+                { upsert: true }
+            )
+            res.send({ saved: true })
+        }))
+
+        app.delete('/saved/:contestId', verifyToken, asyncHandler(async (req, res) => {
+            await savedCollection.deleteOne({ email: req.dbUser.email, contestId: String(req.params.contestId) })
+            res.send({ saved: false })
+        }))
+
+        // Newsletter signup (public). Idempotent per email.
+        app.post('/subscribe', asyncHandler(async (req, res) => {
+            const email = String(req.body?.email || '').trim().toLowerCase()
+            if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw httpError(400, 'Please enter a valid email address')
+            await subscribersCollection.updateOne({ email }, { $setOnInsert: { email, createdAt: new Date() } }, { upsert: true })
+            res.send({ subscribed: true })
+        }))
+
+        // -------------------------------------------------------------------
+        // Dashboard stats — shaped by the caller's role
+        // -------------------------------------------------------------------
+        app.get('/stats', verifyToken, asyncHandler(async (req, res) => {
+            const { email, role } = req.dbUser
+            const now = new Date().toISOString()
+
+            if (role === 'admin') {
+                const [users, creators, contests, pending, accepted, payments, revenueAgg] = await Promise.all([
+                    usersCollection.countDocuments(),
+                    usersCollection.countDocuments({ role: 'creator' }),
+                    contestsCollection.countDocuments(),
+                    contestsCollection.countDocuments({ status: 'Pending' }),
+                    contestsCollection.countDocuments({ status: 'Accepted' }),
+                    paymentsCollection.countDocuments({ status: 'Success' }),
+                    paymentsCollection.aggregate([
+                        { $match: { status: 'Success' } },
+                        { $group: { _id: null, total: { $sum: '$entryFee' } } },
+                    ]).toArray(),
+                ])
+                return res.send({ role, users, creators, contests, pending, accepted, entries: payments, revenue: revenueAgg[0]?.total || 0 })
+            }
+
+            if (role === 'creator') {
+                const mine = await contestsCollection.find({ creatorEmail: email }).toArray()
+                const accepted = mine.filter(c => c.status === 'Accepted')
+                const participants = mine.reduce((n, c) => n + (Number(c.participation) || 0), 0)
+                const revenue = mine.reduce((n, c) => n + (Number(c.participation) || 0) * (Number(c.entryFee) || 0), 0)
+                const awaitingWinner = accepted.filter(c => c.contestResult !== 'Declared Winner' && c.deadline && c.deadline < now).length
+                const top = [...mine].sort((a, b) => (b.participation || 0) - (a.participation || 0)).slice(0, 5)
+                    .map(c => ({ _id: c._id, contestName: c.contestName, participation: c.participation || 0, status: c.status }))
+                return res.send({
+                    role, total: mine.length, accepted: accepted.length,
+                    pending: mine.filter(c => c.status === 'Pending').length,
+                    participants, revenue, awaitingWinner, top,
+                })
+            }
+
+            const [entries, wins, saved, myPayments] = await Promise.all([
+                paymentsCollection.countDocuments({ participantEmail: email, status: 'Success' }),
+                contestsCollection.find({ winnerEmail: email }).toArray(),
+                savedCollection.countDocuments({ email }),
+                paymentsCollection.find({ participantEmail: email, status: 'Success' }).toArray(),
+            ])
+            const ids = myPayments.filter(p => ObjectId.isValid(p.contestId)).map(p => new ObjectId(p.contestId))
+            const joined = ids.length ? await contestsCollection.find({ _id: { $in: ids } }).toArray() : []
+            const upcoming = joined
+                .filter(c => c.deadline && c.deadline > now && c.contestResult !== 'Declared Winner')
+                .sort((a, b) => a.deadline.localeCompare(b.deadline)).slice(0, 4)
+                .map(c => ({ _id: c._id, contestName: c.contestName, deadline: c.deadline }))
+            res.send({
+                role, entries, wins: wins.length, saved,
+                prizeWon: wins.reduce((n, c) => n + (Number(c.prize) || 0), 0),
+                winRate: entries ? Math.round((wins.length / entries) * 100) : 0,
+                upcoming,
+            })
         }))
 
         // 404 for anything unmatched.
