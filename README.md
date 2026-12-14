@@ -51,3 +51,10 @@ The server logs `Contest Corner server is running on port: 5000` once it starts 
 | PUT, DELETE | `/saved/:contestId` | user | Save / unsave a contest |
 | GET | `/stats` | user | Dashboard stats shaped by the caller's role (user, creator, admin) |
 | POST | `/subscribe` | public | Newsletter signup (idempotent per email) |
+
+## Payments
+
+- Entry fees use Stripe PaymentIntents. The server verifies the amount, contest and payer before recording an entry.
+- **Webhook** `POST /webhooks/stripe` (signature verified with `STRIPE_WEBHOOK_SECRET`) records an entry even if the browser closes after paying, and refunds payments that land after a contest closed. Locally: `stripe listen --forward-to localhost:5000/webhooks/stripe` prints the signing secret to put in `.env`. In production add the endpoint in the Stripe dashboard for `payment_intent.succeeded` and `charge.refunded`.
+- `POST /contests/:id/cancel` cancels a live/closed contest and refunds every entry. `POST /payments/:id/refund` (admin) refunds one entry.
+- Winners get a payout record (`/payouts`, admin). Prizes are paid outside Stripe; an admin marks them paid with a reference.

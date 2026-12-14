@@ -37,12 +37,14 @@ const verifyTokenAsync = promisify(jwt.verify)
 // Accepted / Rejected); `phase` is the derived, user-facing state. Closing at
 // the deadline is derived, so it never depends on a cron job running.
 //   draft -> review -> live -> closed -> completed        (rejected: edit => review)
+//   cancelled: an admin/creator cancelled a live contest; every entry fee is refunded
 // ---------------------------------------------------------------------------
 const phaseOf = c => {
     if (!c) return 'unknown'
     if (c.status === 'Draft') return 'draft'
     if (c.status === 'Pending') return 'review'
     if (c.status === 'Rejected') return 'rejected'
+    if (c.status === 'Cancelled') return 'cancelled'
     if (c.contestResult === 'Declared Winner') return 'completed'
     const d = c.deadline ? new Date(c.deadline) : null
     if (d && !isNaN(d.getTime()) && d.getTime() < Date.now()) return 'closed'
@@ -98,6 +100,8 @@ const corsOptions = {
     optionSuccessStatus: 200,
 }
 app.use(cors(corsOptions))
+// Stripe signs the RAW body, so this route must be parsed before express.json().
+app.use('/webhooks/stripe', express.raw({ type: 'application/json' }))
 app.use(express.json())
 
 const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.ifklbg0.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0`;
@@ -125,12 +129,17 @@ async function run() {
         const taskSubmitsCollection = client.db('contestCornerDB').collection('taskSubmits')
         const savedCollection = client.db('contestCornerDB').collection('saved')
         const subscribersCollection = client.db('contestCornerDB').collection('subscribers')
+        const payoutsCollection = client.db('contestCornerDB').collection('payouts')
 
         // Best-effort uniqueness so one user cannot register twice for a
         // contest. Ignored when the index already exists (old duplicate data).
         try {
             await paymentsCollection.createIndex({ participantEmail: 1, contestId: 1 }, { unique: true, background: true })
         } catch (_) { /* index already present or duplicates exist — runtime guard still applies */ }
+
+        try {
+            await payoutsCollection.createIndex({ contestId: 1 }, { unique: true, background: true })
+        } catch (_) { /* already present */ }
 
         try {
             await savedCollection.createIndex({ email: 1, contestId: 1 }, { unique: true, background: true })
@@ -519,6 +528,7 @@ async function run() {
             }
             const isAdmin = req.dbUser?.role === 'admin'
             const phase = phaseOf(contest)
+            if (phase === 'cancelled') throw httpError(400, 'A cancelled contest cannot be changed')
             const body = { ...req.body }
             const unset = {}
             const submitForReview = body.submitForReview === true
@@ -732,6 +742,22 @@ async function run() {
                     },
                 }
             )
+            await payoutsCollection.updateOne(
+                { contestId: String(contest._id) },
+                {
+                    $setOnInsert: {
+                        contestId: String(contest._id),
+                        contestName: contest.contestName,
+                        creatorEmail: contest.creatorEmail,
+                        winnerEmail,
+                        winnerName,
+                        amount: Number(contest.prize) || 0,
+                        status: 'pending',
+                        createdAt: new Date(),
+                    },
+                },
+                { upsert: true }
+            )
             res.send(result)
         }))
 
@@ -743,11 +769,185 @@ async function run() {
                 return res.status(403).send({ message: 'Forbidden access' })
             }
             const result = await contestsCollection.find({ winnerEmail: email }).sort({ _id: -1 }).toArray()
-            res.send(result)
+            const payouts = await payoutsCollection.find({ contestId: { $in: result.map(c => String(c._id)) } }).toArray()
+            const byContest = new Map(payouts.map(p => [p.contestId, p]))
+            res.send(result.map(c => ({
+                ...c,
+                payout: byContest.get(String(c._id))
+                    ? { status: byContest.get(String(c._id)).status, paidAt: byContest.get(String(c._id)).paidAt, reference: byContest.get(String(c._id)).reference }
+                    : { status: 'pending' },
+            })))
         }))
 
         // -------------------------------------------------------------------
         // Payments
+        // -------------------------------------------------------------------
+        // Payments: entries, webhooks, refunds, payouts
+        // -------------------------------------------------------------------
+
+        const newReceiptNo = () => {
+            const d = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+            return `CC-${d}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
+        }
+
+        const canEnter = contest =>
+            contest && contest.status === 'Accepted' && phaseOf(contest) === 'live'
+
+        // Idempotent: the browser callback (/payments) and the Stripe webhook
+        // both call this, and whichever arrives second is a no-op. A paid entry
+        // therefore still registers if the user closes the tab after paying.
+        const registerEntry = async ({ contest, email, name, transactionId, entryFee }) => {
+            const existing = await paymentsCollection.findOne({
+                participantEmail: email, contestId: String(contest._id),
+            })
+            if (existing) return { created: false, payment: existing }
+            const doc = {
+                participantEmail: email,
+                participantName: name || '',
+                prize: contest.prize,
+                entryFee,
+                transactionId,
+                receiptNo: newReceiptNo(),
+                date: new Date(),
+                contestId: String(contest._id),
+                contestName: contest.contestName,
+                task: contest.taskSubmited,
+                status: 'Success',
+            }
+            try {
+                const result = await paymentsCollection.insertOne(doc)
+                await contestsCollection.updateOne({ _id: contest._id }, { $inc: { participation: 1 } })
+                return { created: true, payment: { ...doc, _id: result.insertedId } }
+            } catch (error) {
+                if (error?.code === 11000) {
+                    const again = await paymentsCollection.findOne({ participantEmail: email, contestId: String(contest._id) })
+                    return { created: false, payment: again }
+                }
+                throw error
+            }
+        }
+
+        // Refund one entry through Stripe (free entries just get marked).
+        const refundEntry = async (payment, reason) => {
+            if (payment.status === 'Refunded') return { ok: true }
+            try {
+                if (String(payment.transactionId || '').startsWith('pi_') && Number(payment.entryFee) > 0) {
+                    await stripe.refunds.create({ payment_intent: payment.transactionId }, { idempotencyKey: `refund-${payment._id}` })
+                }
+                await paymentsCollection.updateOne(
+                    { _id: payment._id },
+                    { $set: { status: 'Refunded', refundedAt: new Date(), refundReason: reason }, $unset: { refundError: '' } }
+                )
+                return { ok: true }
+            } catch (err) {
+                await paymentsCollection.updateOne({ _id: payment._id }, { $set: { refundError: String(err.message || err).slice(0, 200) } })
+                return { ok: false, error: err.message }
+            }
+        }
+
+        // Stripe -> us. Verified with the endpoint signing secret; unsigned
+        // or tampered calls are rejected.
+        app.post('/webhooks/stripe', asyncHandler(async (req, res) => {
+            const secret = process.env.STRIPE_WEBHOOK_SECRET
+            if (!secret) return res.status(503).send({ message: 'Webhook is not configured' })
+            let event
+            try {
+                event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], secret)
+            } catch (err) {
+                return res.status(400).send({ message: 'Invalid signature' })
+            }
+
+            if (event.type === 'payment_intent.succeeded') {
+                const pi = event.data.object
+                const { contestId, email } = pi.metadata || {}
+                if (contestId && email && ObjectId.isValid(contestId)) {
+                    const [contest, user] = await Promise.all([
+                        contestsCollection.findOne({ _id: new ObjectId(contestId) }),
+                        usersCollection.findOne({ email }),
+                    ])
+                    if (contest && user) {
+                        const paid = Number(pi.amount_received ?? pi.amount) / 100
+                        if (canEnter(contest) || (await paymentsCollection.findOne({ participantEmail: email, contestId }))) {
+                            await registerEntry({ contest, email, name: user.name, transactionId: pi.id, entryFee: paid })
+                        } else {
+                            // Paid, but the contest closed / was cancelled in the meantime: give the money back.
+                            await stripe.refunds.create({ payment_intent: pi.id }, { idempotencyKey: `late-${pi.id}` })
+                        }
+                    }
+                }
+            }
+
+            if (event.type === 'charge.refunded') {
+                const charge = event.data.object
+                if (charge.payment_intent) {
+                    await paymentsCollection.updateOne(
+                        { transactionId: charge.payment_intent, status: 'Success' },
+                        { $set: { status: 'Refunded', refundedAt: new Date(), refundReason: 'Refunded in Stripe' } }
+                    )
+                }
+            }
+            res.send({ received: true })
+        }))
+
+        // Cancel a live contest: refund every entry, then mark it cancelled.
+        // Safe to call again to retry refunds that failed the first time.
+        app.post('/contests/:id/cancel', verifyToken, assertActive, asyncHandler(async (req, res) => {
+            const contest = await contestsCollection.findOne({ _id: toObjectId(req.params.id, 'contest id') })
+            if (!contest) return res.status(404).send({ message: 'Contest not found' })
+            if (!canManageContest(req, contest)) return res.status(403).send({ message: 'Forbidden access' })
+            const phase = phaseOf(contest)
+            if (!['live', 'closed', 'cancelled'].includes(phase)) throw httpError(400, 'Only a live or closed contest can be cancelled')
+            const reason = String(req.body?.reason || contest.cancelReason || '').trim()
+            if (reason.length < 10) throw httpError(400, 'Please give a reason (at least 10 characters)')
+
+            if (phase !== 'cancelled') {
+                await contestsCollection.updateOne(
+                    { _id: contest._id },
+                    { $set: { status: 'Cancelled', cancelReason: reason.slice(0, 500), cancelledAt: new Date(), cancelledBy: req.dbUser.email } }
+                )
+            }
+            const payments = await paymentsCollection.find({ contestId: String(contest._id), status: 'Success' }).toArray()
+            let refunded = 0
+            const failed = []
+            for (const p of payments) {
+                const r = await refundEntry(p, 'Contest cancelled')
+                if (r.ok) refunded++
+                else failed.push({ email: p.participantEmail, error: r.error })
+            }
+            res.send({ cancelled: true, refunded, failed })
+        }))
+
+        // Admin: refund a single entry.
+        app.post('/payments/:id/refund', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
+            const payment = await paymentsCollection.findOne({ _id: toObjectId(req.params.id, 'payment id') })
+            if (!payment) return res.status(404).send({ message: 'Payment not found' })
+            if (payment.status !== 'Success') throw httpError(400, 'Only a successful payment can be refunded')
+            const contest = await contestsCollection.findOne({ _id: new ObjectId(payment.contestId) })
+            if (contest?.winnerEmail === payment.participantEmail) throw httpError(400, 'The winner\'s entry cannot be refunded')
+            const r = await refundEntry(payment, String(req.body?.reason || 'Refunded by admin').slice(0, 200))
+            if (!r.ok) throw httpError(502, `Stripe could not refund: ${r.error}`)
+            res.send({ refunded: true })
+        }))
+
+        // Winner payouts. The platform pays prizes outside Stripe, so each win
+        // gets a record an admin marks as paid (with a reference) once sent.
+        app.get('/payouts', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
+            const filter = ['pending', 'paid'].includes(req.query.status) ? { status: req.query.status } : {}
+            res.send(await payoutsCollection.find(filter).sort({ createdAt: -1 }).toArray())
+        }))
+
+        app.patch('/payouts/:id/paid', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
+            const reference = String(req.body?.reference || '').trim()
+            if (reference.length < 3) throw httpError(400, 'Add a payment reference (at least 3 characters)')
+            const result = await payoutsCollection.updateOne(
+                { _id: toObjectId(req.params.id, 'payout id'), status: 'pending' },
+                { $set: { status: 'paid', reference: reference.slice(0, 100), paidAt: new Date(), paidBy: req.dbUser.email } }
+            )
+            if (!result.matchedCount) throw httpError(404, 'Pending payout not found')
+            res.send(result)
+        }))
+
+
         // -------------------------------------------------------------------
 
         // Create a Stripe PaymentIntent (or a free-join marker) for entering a
@@ -759,11 +959,8 @@ async function run() {
 
             const contest = await contestsCollection.findOne({ _id: toObjectId(contestId, 'contest id') })
             if (!contest) return res.status(404).send({ message: 'Contest not found' })
-            if (contest.status !== 'Accepted') throw httpError(400, 'This contest is not open for entry')
             if (contest.creatorEmail === req.dbUser.email) throw httpError(400, 'You cannot enter a contest you created')
-            if (contest.contestResult === 'Declared Winner') throw httpError(400, 'Winner already declared')
-            const deadline = toDate(contest.deadline)
-            if (deadline && deadline.getTime() < Date.now()) throw httpError(400, 'Entry deadline has passed')
+            if (!canEnter(contest)) throw httpError(400, 'This contest is not open for entry')
 
             const alreadyRegistered = await paymentsCollection.findOne({
                 participantEmail: req.dbUser.email,
@@ -798,9 +995,8 @@ async function run() {
 
             const contest = await contestsCollection.findOne({ _id: toObjectId(contestId, 'contest id') })
             if (!contest) return res.status(404).send({ message: 'Contest not found' })
-            if (contest.status !== 'Accepted') throw httpError(400, 'This contest is not open for entry')
             if (contest.creatorEmail === req.dbUser.email) throw httpError(400, 'You cannot enter a contest you created')
-            if (contest.contestResult === 'Declared Winner') throw httpError(400, 'Winner already declared')
+            if (!canEnter(contest)) throw httpError(400, 'This contest is not open for entry')
 
             const entryFee = Number(contest.entryFee) || 0
             let transactionId = 'FREE'
@@ -818,29 +1014,14 @@ async function run() {
                 transactionId = paymentIntentId
             }
 
-            const doc = {
-                participantEmail: req.dbUser.email,
-                participantName: req.dbUser.name || req.body.participantName || '',
-                prize: contest.prize,
-                entryFee,
-                transactionId,
-                date: new Date(),
-                contestId: String(contestId),
-                contestName: contest.contestName,
-                task: contest.taskSubmited,
-                status: 'Success',
+            const { created, payment } = await registerEntry({
+                contest, email: req.dbUser.email, name: req.dbUser.name, transactionId, entryFee,
+            })
+            // The webhook may have recorded this entry first — that is fine, not an error.
+            if (!created && transactionId === 'FREE') {
+                return res.status(409).send({ message: 'You are already registered for this contest' })
             }
-
-            try {
-                const result = await paymentsCollection.insertOne(doc)
-                await contestsCollection.updateOne({ _id: contest._id }, { $inc: { participation: 1 } })
-                res.send(result)
-            } catch (error) {
-                if (error?.code === 11000) {
-                    return res.status(409).send({ message: 'You are already registered for this contest' })
-                }
-                throw error
-            }
+            res.send({ insertedId: payment._id, receiptNo: payment.receiptNo })
         }))
 
         // A user's payments (self or admin), each enriched with its contest's
@@ -946,7 +1127,7 @@ async function run() {
             }
 
             if (role === 'admin') {
-                const [users, creators, contests, pending, accepted, payments, revenueAgg, creatorRequests] = await Promise.all([
+                const [users, creators, contests, pending, accepted, payments, revenueAgg, creatorRequests, payoutAgg] = await Promise.all([
                     usersCollection.countDocuments(),
                     usersCollection.countDocuments({ role: 'creator' }),
                     contestsCollection.countDocuments(),
@@ -958,8 +1139,12 @@ async function run() {
                         { $group: { _id: null, total: { $sum: '$entryFee' } } },
                     ]).toArray(),
                     usersCollection.countDocuments({ 'creatorRequest.status': 'pending' }),
+                    payoutsCollection.aggregate([
+                        { $match: { status: 'pending' } },
+                        { $group: { _id: null, count: { $sum: 1 }, amount: { $sum: '$amount' } } },
+                    ]).toArray(),
                 ])
-                return res.send({ role, users, creators, contests, pending, accepted, creatorRequests, allEntries: payments, revenue: revenueAgg[0]?.total || 0, participant })
+                return res.send({ role, users, creators, contests, pending, accepted, creatorRequests, pendingPayouts: payoutAgg[0]?.count || 0, pendingPayoutAmount: payoutAgg[0]?.amount || 0, allEntries: payments, revenue: revenueAgg[0]?.total || 0, participant })
             }
 
             if (role === 'creator') {
