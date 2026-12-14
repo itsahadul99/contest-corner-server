@@ -3,10 +3,34 @@ require('dotenv').config()
 const cors = require('cors')
 const app = express()
 const jwt = require('jsonwebtoken')
-const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
+const { promisify } = require('util')
+const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb')
 const stripe = require("stripe")(process.env.STRIPE_SK)
-const port = process.env.PORT || 5000;
+const port = process.env.PORT || 5000
 
+// ---------------------------------------------------------------------------
+// Small shared helpers (kept in one file intentionally)
+// ---------------------------------------------------------------------------
+
+// Wrap an async route handler so thrown errors go to the error middleware
+// instead of leaving the request hanging.
+const asyncHandler = fn => (req, res, next) =>
+    Promise.resolve(fn(req, res, next)).catch(next)
+
+// Build a 4xx/5xx error object carrying an HTTP status.
+const httpError = (status, message) => {
+    const err = new Error(message)
+    err.status = status
+    return err
+}
+
+// Convert a user-supplied id into a valid ObjectId (400 otherwise).
+const toObjectId = (id, label = 'id') => {
+    if (!ObjectId.isValid(id)) throw httpError(400, `Invalid ${label}`)
+    return new ObjectId(id)
+}
+
+const verifyTokenAsync = promisify(jwt.verify)
 
 // middleware
 const corsOptions = {
@@ -27,387 +51,664 @@ const client = new MongoClient(uri, {
         deprecationErrors: true,
     }
 });
-// middle were
-const verifyToken = (req, res, next) => {
-    if (!req.headers) {
-        return res.status(401).send({ message: "Unauthorized access" })
-    }
-    const token = req.headers.authorization.split(' ')[1];
-    jwt.verify(token, process.env.ACCESS_TOKEN_SECRETS, (err, decoded) => {
-        if (err) {
-            return res.status(403).send({ message: 'Forbidden access' })
-        }
-        req.user = decoded;
-        next()
-    })
+
+// Normalise a date-ish value (Date | ISO string) for comparisons.
+const toDate = value => {
+    const d = value instanceof Date ? value : new Date(value)
+    return isNaN(d.getTime()) ? null : d
 }
+
 async function run() {
     try {
-        // await client.connect();
         const usersCollection = client.db('contestCornerDB').collection('users');
         const contestsCollection = client.db('contestCornerDB').collection('contests');
         const paymentsCollection = client.db('contestCornerDB').collection('payments')
-        const taskSubmittedCollection = client.db('contestCornerDB').collection('taskSubmits')
-        // authentication related
-        // jwt api
-        app.post('/jwt', async (req, res) => {
-            const user = req.body;
+        const taskSubmitsCollection = client.db('contestCornerDB').collection('taskSubmits')
+
+        // Best-effort uniqueness so one user cannot register twice for a
+        // contest. Ignored when the index already exists (old duplicate data).
+        try {
+            await paymentsCollection.createIndex({ participantEmail: 1, contestId: 1 }, { unique: true, background: true })
+        } catch (_) { /* index already present or duplicates exist — runtime guard still applies */ }
+
+        // -------------------------------------------------------------------
+        // Auth middleware
+        // -------------------------------------------------------------------
+
+        // Requires a valid Bearer token; loads the matching user doc into
+        // req.dbUser. Returns 401 for a missing/invalid-format token and 403
+        // for an expired/tampered token.
+        const verifyToken = asyncHandler(async (req, res, next) => {
+            const header = req.headers.authorization || ''
+            const token = header.startsWith('Bearer ') ? header.split(' ')[1] : null
+            if (!token) return res.status(401).send({ message: 'Unauthorized access' })
+            let decoded
+            try {
+                decoded = await verifyTokenAsync(token, process.env.ACCESS_TOKEN_SECRETS)
+            } catch (err) {
+                // Expired, malformed or tampered token.
+                return res.status(401).send({ message: 'Unauthorized access' })
+            }
+            const dbUser = await usersCollection.findOne({ email: decoded?.email })
+            if (!dbUser) return res.status(401).send({ message: 'Unauthorized access' })
+            req.user = { email: dbUser.email, role: dbUser.role }
+            req.dbUser = dbUser
+            next()
+        })
+
+        // Blocks actions from users an admin has blocked.
+        const assertActive = (req, res, next) => {
+            if (req.dbUser?.status === 'blocked') {
+                return res.status(403).send({ message: 'Your account has been blocked by admin' })
+            }
+            next()
+        }
+
+        const verifyRole = role => (req, res, next) =>
+            req.dbUser?.role === role ? next() : res.status(403).send({ message: 'Forbidden access' })
+
+        // True when the request user is an admin OR matches the given email.
+        const isSelfOrAdmin = (req, email) =>
+            req.dbUser?.email === email || req.dbUser?.role === 'admin'
+
+        // True when the request user can manage a contest (its creator, or admin).
+        const canManageContest = (req, contest) =>
+            req.dbUser?.role === 'admin' ||
+            (req.dbUser?.role === 'creator' && contest?.creatorEmail === req.dbUser?.email)
+
+        // -------------------------------------------------------------------
+        // Authentication
+        // -------------------------------------------------------------------
+
+        app.post('/jwt', asyncHandler(async (req, res) => {
+            const user = req.body || {}
             const token = jwt.sign(user, process.env.ACCESS_TOKEN_SECRETS, { expiresIn: '2h' })
             res.send({ token })
-        })
-        // verify admin 
-        const verifyAdmin = async (req, res, next) => {
-            const user = req.user;
-            const query = { email: user?.email }
-            const result = await usersCollection.findOne(query)
-            if (!result || result?.role !== "admin") return res.status(401).send({ message: "Unauthorized access" })
-            next()
-        }
-        // verify admin 
-        const verifyCreator = async (req, res, next) => {
-            const user = req.user;
-            const query = { email: user?.email }
-            const result = await usersCollection.findOne(query)
-            if (!result || result?.role !== "creator") return res.status(401).send({ message: "Unauthorized access" })
-            next()
-        }
-        // user related api 
-        app.put('/user', async (req, res) => {
-            const user = req.body;
-            // if user already exists
-            const query = { email: user?.email }
-            const isExist = await usersCollection.findOne(query)
-            if (isExist) {
-                return res.send(isExist)
-            }
-            const filter = { email: user?.email }
-            const options = { upsert: true }
-            const updateDoc = {
-                $set: {
-                    ...user,
-                    timeStamp: Date.now()
-                }
-            }
-            const result = await usersCollection.updateOne(filter, updateDoc, options)
-            res.send(result)
-        })
+        }))
 
-        // task submit related api 
-        app.post('/submittedTask', async (req, res) => {
-            const submitData = req.body;
-            const result = await taskSubmittedCollection.insertOne(submitData)
-            res.send(result);
-        })
+        // -------------------------------------------------------------------
+        // Users
+        // -------------------------------------------------------------------
 
-        // get all the submit data 
-        app.get('/submittedTask', async (req, res) => {
-            const result = await taskSubmittedCollection.find().toArray()
-            res.send(result)
-        })
-        // declare win
-        app.patch('/declareWin', verifyToken, verifyCreator, async (req, res) => {
-            const id = req.query.id;
-            const updateData = req.body;
-            const filter = { contestId: id }
-            const updateDoc = {
-                $set: {
-                    ...updateData
-                }
-            }
-            const result = await taskSubmittedCollection.updateMany(filter, updateDoc)
-            const anotherUpdate = await contestsCollection.updateOne({ _id: new ObjectId(id) }, { $set: { contestResult: updateData?.contestResult, winnerName: updateData?.winnerName, winnerImg: updateData?.winnerImg, winnerEmail: updateData?.winnerEmail } })
-            const anotherUpdates = await paymentsCollection.updateMany({ contestId: id }, { $set: { contestResult: updateData?.contestResult, winnerEmail: updateData?.winnerEmail } })
-            res.send(result)
-        })
-        // get the latest winner 
-        app.get('/latestWinner', async (req, res) => {
-            const result = await contestsCollection.find({ contestResult: 'Declared Winner' }).sort({ _id: -1 }).limit(1).toArray();
-            res.send(result)
-        })
-        // get the top 5 contest creators
-        app.get('/topCreators', async (req, res) => {
-            const query = {
-                participation: {
-                    $gt: 0
-                }
-            }
-            const result = await contestsCollection.find(query).sort({ participation: -1 }).limit(4).toArray()
-            res.send(result)
-        })
-        // get user win or lose rate 
-        app.get('/userWin/:email', async (req, res) => {
-            const participantEmail = req.params.email;
-            const pipeline = [
+        // Create the user on first sign-in, or return the existing profile.
+        app.put('/user', asyncHandler(async (req, res) => {
+            const user = req.body
+            if (!user?.email) throw httpError(400, 'Email is required')
+            const isExist = await usersCollection.findOne({ email: user.email })
+            if (isExist) return res.send(isExist)
+            const result = await usersCollection.updateOne(
+                { email: user.email },
                 {
-                    $match: { participantEmail } // Filter tasks by the given participant email
+                    $set: {
+                        name: user.name || '',
+                        img: user.img || '',
+                        role: 'user',
+                        status: 'unblocked',
+                        timeStamp: Date.now(),
+                    },
                 },
-                {
-                    $lookup: {
-                        from: 'payments',
-                        localField: 'participantEmail',
-                        foreignField: 'participantEmail',
-                        as: 'payments'
-                    }
-                },
-                {
-                    $facet: {
-                        attempted: [
-                            { $count: "attemptedCount" }
-                        ],
-                        completed: [
-                            { $match: { winnerEmail: participantEmail } },
-                            { $count: "completedCount" }
-                        ]
-                    }
-                },
-                {
-                    $project: {
-                        attemptedCount: { $ifNull: [{ $arrayElemAt: ["$attempted.attemptedCount", 0] }, 0] },
-                        completedCount: { $ifNull: [{ $arrayElemAt: ["$completed.completedCount", 0] }, 0] }
-                    }
-                }
-            ];
-            const result = await taskSubmittedCollection.aggregate(pipeline).toArray();
-            res.send({ attemptedCount: result[0].attemptedCount, completedCount: result[0].completedCount })
+                { upsert: true }
+            )
+            res.send(result)
+        }))
 
-        })
-        // get all submission for a single contest
-        app.get('/contestSubmitDetails/:id', async (req, res) => {
-            const id = req.params.id;
-            const query = { contestId: id }
-            const result = await taskSubmittedCollection.find(query).toArray()
-            res.send(result)
-        })
-        // get win contest for user 
-        app.get('/winningContest', async (req, res) => {
-            const name = req.query.name;
-            const result = await contestsCollection.find({ winnerName: name }).toArray();
-            res.send(result)
-        })
-        // update user 
-        app.put('/user/update/:email', verifyToken, async (req, res) => {
-            const email = req.params.email;
-            const updateInfo = req.body;
-            const query = { email: email }
-            const updateDoc = {
-                $set: {
-                    address: updateInfo?.address,
-                    name: updateInfo?.name,
-                    img: updateInfo?.img_url,
-                }
+        // Public-ish own profile lookup (self or admin).
+        app.get('/user/:email', verifyToken, asyncHandler(async (req, res) => {
+            const { email } = req.params
+            if (!isSelfOrAdmin(req, email)) {
+                return res.status(403).send({ message: 'Forbidden access' })
             }
-            const result = await usersCollection.updateOne(query, updateDoc)
-            res.send(result)
-        })
-        // get a user data 
-        app.get('/user/:email', verifyToken, async (req, res) => {
-            const email = req.params.email;
             const result = await usersCollection.findOne({ email })
             res.send(result)
-        })
-        // update user role
-        app.patch('/user/update/:email', verifyToken, verifyAdmin, async (req, res) => {
-            const email = req.params.email;
-            const user = req.body;
-            const filter = { email: email }
-            const updateDoc = {
-                $set: {
-                    ...user, timeStamp: new Date()
-                },
+        }))
+
+        // Self profile update (only the account owner may edit their profile).
+        app.put('/user/update/:email', verifyToken, assertActive, asyncHandler(async (req, res) => {
+            const { email } = req.params
+            if (req.dbUser?.email !== email) {
+                return res.status(403).send({ message: 'Forbidden access' })
             }
-            const result = await usersCollection.updateOne(filter, updateDoc)
-            res.send(result)
-        })
-        // delete a user
-        app.delete('/user/delete/:id', verifyToken, verifyAdmin, async (req, res) => {
-            const id = req.params.id;
-            const query = { _id: new ObjectId(id) }
-            const result = await usersCollection.deleteOne(query)
-            res.send(result)
-        })
-        // get all the users
-        app.get('/users', verifyToken, verifyAdmin, async (req, res) => {
-            const result = await usersCollection.find().toArray()
-            res.send(result)
-        })
-        // Get all the contests
-        app.get('/contests', async (req, res) => {
-            const value = req.query.value || '';
-            const regex = new RegExp(value, 'i');
-            const page = parseInt(req.query.page) || 0; 
-            const size = parseInt(req.query.size) || 10;
-            const result = await contestsCollection
-                .find({ tags: { $regex: regex } })
-                .skip(page * size) 
-                .limit(size)
-                .toArray();
-            const totalCount = await contestsCollection
-                .countDocuments({ tags: { $regex: regex } });
-            res.send({ data: result, totalCount });
-        });
-        app.get('/popularContests', async (req, res) => {
-            const query = { participation: -1 }
-            const result = await contestsCollection.find().sort(query).toArray()
-            res.send(result)
-        })
-        // get a single data for details 
-        app.get('/contestDetails/:id', async (req, res) => {
-            const id = req.params.id;
-            const query = { _id: new ObjectId(id) }
-            const result = await contestsCollection.findOne(query)
-            res.send(result);
-        })
-        // edit contest 
-        app.get('/editContest/:id', verifyToken, verifyCreator, async (req, res) => {
-            const id = req.params.id;
-            const query = { _id: new ObjectId(id) }
-            const result = await contestsCollection.findOne(query)
-            res.send(result);
-        })
-        // get a single data for details 
-        app.get('/payment/:id', async (req, res) => {
-            const id = req.params.id;
-            const query = { _id: new ObjectId(id) }
-            const result = await contestsCollection.findOne(query)
-            res.send(result);
-        })
-        // update contest status or approved contest
-        app.patch('/contests/update/:id', verifyToken, verifyAdmin, async (req, res) => {
-            const id = req.params.id;
-            const contest = req.body;
-            const filter = { _id: new ObjectId(id) }
-            const updateDoc = {
-                $set: {
-                    ...contest,
-                }
-            }
-            const result = await contestsCollection.updateOne(filter, updateDoc)
-            res.send(result)
-        })
-        // delete a contest 
-        app.delete('/contests/delete/:id', async (req, res) => {
-            const id = req.params.id;
-            const query = { _id: new ObjectId(id) }
-            const result = await contestsCollection.deleteOne(query)
-            res.send(result)
-        })
-        // add contest
-        app.post('/addContest', verifyToken, verifyCreator, async (req, res) => {
-            const contestData = req.body;
-            const result = await contestsCollection.insertOne(contestData)
-            res.send(result)
-        })
-        // admin related api 
-        app.patch('/updateContest', verifyToken, verifyAdmin, async (req, res) => {
-            const id = req.params.id;
-            const query = { _id: id }
-            const result = await contestsCollection.updateOne(query)
-            res.send(result)
-        })
-        // get specific user contest data 
-        app.get('/myContest/:email', verifyToken, verifyCreator, async (req, res) => {
-            const email = req.params.email;
-            const query = { creatorEmail: email }
-            const result = await contestsCollection.find(query).toArray()
-            res.send(result)
-        })
-        // role management api 
-        // get user role 
-        app.get('/user/:email', verifyToken, async (req, res) => {
-            const email = req.params.email;
-            const result = await usersCollection.findOne({ email: email })
-            res.send(result)
-        })
-        // payment related api 
-        app.post("/create-payment-intent", async (req, res) => {
-            const { price } = req.body;
-            const amount = parseInt(price * 100)
-            // Create a PaymentIntent with the order amount and currency
-            const paymentIntent = await stripe.paymentIntents.create({
-                amount: amount,
-                currency: "usd",
-                automatic_payment_methods: {
-                    enabled: true,
-                },
-            });
-            res.send({
-                clientSecret: paymentIntent.client_secret,
-            });
-        });
-        // store the payment data on db
-        app.post('/payments', async (req, res) => {
-            const paymentData = req.body;
-            const result = await paymentsCollection.insertOne(paymentData)
-            const updateComment = await contestsCollection.updateOne({
-                _id: new ObjectId(paymentData?.contestId)
-            },
+            const info = req.body || {}
+            const result = await usersCollection.updateOne(
+                { email },
                 {
-                    $inc: {
-                        participation: 1
-                    }
+                    $set: {
+                        address: info.address ?? '',
+                        name: info.name ?? req.dbUser.name,
+                        img: info.img_url || info.userImg || info.img || req.dbUser.img,
+                    },
                 }
             )
             res.send(result)
-        })
-        // get user payment
-        app.get('/payments/:email', verifyToken, async (req, res) => {
-            const email = req.params.email;
-            const query = { participantEmail: email }
-            const result = await paymentsCollection.find(query).toArray()
-            res.send(result)
-        })
+        }))
 
-        // implement leader board
-        app.get('/leaderBoard', async (req, res) => {
+        // Role / status management (admin only).
+        app.patch('/user/update/:email', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
+            const { email } = req.params
+            const user = req.body || {}
+            const result = await usersCollection.updateOne(
+                { email },
+                { $set: { role: user.role ?? 'user', status: user.status ?? 'unblocked' } }
+            )
+            res.send(result)
+        }))
+
+        // Delete a user (admin only).
+        app.delete('/user/delete/:id', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
+            const result = await usersCollection.deleteOne({ _id: toObjectId(req.params.id, 'user id') })
+            res.send(result)
+        }))
+
+        // All users (admin only).
+        app.get('/users', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
+            const result = await usersCollection.find().sort({ timeStamp: -1 }).toArray()
+            res.send(result)
+        }))
+
+        // Personal win statistics (self or admin). Attempts = paid registrations,
+        // wins = contests where the user was declared winner.
+        app.get('/userWin/:email', verifyToken, asyncHandler(async (req, res) => {
+            const { email } = req.params
+            if (!isSelfOrAdmin(req, email)) {
+                return res.status(403).send({ message: 'Forbidden access' })
+            }
+            const attemptedCount = await paymentsCollection.countDocuments({ participantEmail: email, status: 'Success' })
+            const completedCount = await contestsCollection.countDocuments({ winnerEmail: email })
+            res.send({ attemptedCount, completedCount })
+        }))
+
+        // -------------------------------------------------------------------
+        // Contests (public browsing)
+        // -------------------------------------------------------------------
+
+        // Public contest listing: only Accepted contests, paginated by tag search.
+        app.get('/contests', asyncHandler(async (req, res) => {
+            const value = req.query.value || ''
+            const page = Math.max(parseInt(req.query.page) || 0, 0)
+            const size = Math.min(Math.max(parseInt(req.query.size) || 9, 1), 50)
+            const filter = { status: 'Accepted' }
+            if (value) filter.tags = { $regex: new RegExp(value, 'i') }
+            const [data, totalCount] = await Promise.all([
+                contestsCollection.find(filter).sort({ _id: -1 }).skip(page * size).limit(size).toArray(),
+                contestsCollection.countDocuments(filter),
+            ])
+            res.send({ data, totalCount })
+        }))
+
+        // Tag search used by the homepage hero. Returns accepted matches only.
+        app.get('/contests/search', asyncHandler(async (req, res) => {
+            const value = req.query.value || ''
+            const filter = { status: 'Accepted' }
+            if (value) filter.tags = { $regex: new RegExp(value, 'i') }
+            const data = await contestsCollection.find(filter).sort({ participation: -1 }).limit(30).toArray()
+            res.send(data)
+        }))
+
+        // All contests regardless of status (admin contest management only).
+        app.get('/contests/all', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
+            const result = await contestsCollection.find().sort({ _id: -1 }).toArray()
+            res.send(result)
+        }))
+
+        // Most-participated accepted contests for the public homepage.
+        app.get('/popularContests', asyncHandler(async (req, res) => {
+            const result = await contestsCollection
+                .find({ status: 'Accepted' })
+                .sort({ participation: -1 })
+                .limit(12)
+                .toArray()
+            res.send(result)
+        }))
+
+        // Single public contest (details page).
+        app.get('/contestDetails/:id', asyncHandler(async (req, res) => {
+            const result = await contestsCollection.findOne({ _id: toObjectId(req.params.id, 'contest id') })
+            if (!result) return res.status(404).send({ message: 'Contest not found' })
+            res.send(result)
+        }))
+
+        // Public metadata used by the payment page loader.
+        app.get('/payment/:id', asyncHandler(async (req, res) => {
+            const result = await contestsCollection.findOne({ _id: toObjectId(req.params.id, 'contest id') })
+            if (!result) return res.status(404).send({ message: 'Contest not found' })
+            res.send(result)
+        }))
+
+        // Latest declared winner (public homepage).
+        app.get('/latestWinner', asyncHandler(async (req, res) => {
+            const result = await contestsCollection
+                .find({ status: 'Accepted', contestResult: 'Declared Winner' })
+                .sort({ _id: -1 })
+                .limit(1)
+                .toArray()
+            res.send(result)
+        }))
+
+        // Top creators by total participation (public homepage). Grouped per
+        // creator so a creator with several accepted contests appears once.
+        app.get('/topCreators', asyncHandler(async (req, res) => {
+            const result = await contestsCollection
+                .aggregate([
+                    { $match: { status: 'Accepted', participation: { $gt: 0 } } },
+                    {
+                        $group: {
+                            _id: '$creatorEmail',
+                            creatorName: { $first: '$creatorName' },
+                            creatorImg: { $first: '$creatorImg' },
+                            participation: { $sum: '$participation' },
+                        },
+                    },
+                    { $sort: { participation: -1 } },
+                    { $limit: 4 },
+                ])
+                .toArray()
+            res.send(result)
+        }))
+
+        // Public leaderboard grouped by winner email.
+        app.get('/leaderBoard', asyncHandler(async (req, res) => {
             const result = await contestsCollection.aggregate([
-                {
-                    $match: { contestResult: 'Declared Winner' }
-                },
-                {
-                    $group: {
-                        _id: '$winnerEmail',
-                        winCount: { $sum: 1 }
-                    }
-                },
+                { $match: { status: 'Accepted', contestResult: 'Declared Winner' } },
+                { $group: { _id: '$winnerEmail', winCount: { $sum: 1 } } },
                 {
                     $lookup: {
                         from: 'users',
                         localField: '_id',
                         foreignField: 'email',
-                        as: 'userDetails'
-                    }
+                        as: 'userDetails',
+                    },
                 },
-                {
-                    $unwind: "$userDetails"
-                },
+                { $unwind: '$userDetails' },
                 {
                     $project: {
                         _id: 0,
-                        name: "$userDetails.name",
-                        email: "$_id",
-                        winCount: 1
-                    }
+                        name: '$userDetails.name',
+                        email: '$_id',
+                        winCount: 1,
+                    },
                 },
-                {
-                    $sort: { winCount: -1 }
-                }
-            ]).toArray();
+                { $sort: { winCount: -1 } },
+            ]).toArray()
             res.send(result)
+        }))
+
+        // -------------------------------------------------------------------
+        // Creator contest management
+        // -------------------------------------------------------------------
+
+        // Create a contest (creator, not blocked). Creator identity is taken
+        // from the token, never from the request body.
+        app.post('/addContest', verifyToken, assertActive, verifyRole('creator'), asyncHandler(async (req, res) => {
+            const contestData = req.body
+            const entryFee = Number(contestData?.entryFee) || 0
+            const prize = Number(contestData?.prize) || 0
+            const deadline = toDate(contestData?.deadline)
+            if (!contestData?.contestName?.trim()) throw httpError(400, 'Contest name is required')
+            if (prize <= 0) throw httpError(400, 'Prize must be greater than 0')
+            if (deadline && deadline.getTime() <= Date.now()) throw httpError(400, 'Deadline must be in the future')
+
+            const doc = {
+                contestName: contestData.contestName.trim(),
+                tags: contestData.tags || '',
+                prize,
+                entryFee,
+                img: contestData.img || '',
+                description: contestData.description || '',
+                deadline: deadline ? deadline.toISOString() : null,
+                taskSubmited: contestData.taskSubmited || '',
+                creatorEmail: req.dbUser.email,
+                creatorImg: req.dbUser.img || contestData.creatorImg || '',
+                creatorName: req.dbUser.name || contestData.creatorName || '',
+                participation: 0,
+                status: 'Pending',
+                timeStamp: Date.now(),
+            }
+            const result = await contestsCollection.insertOne(doc)
+            res.send(result)
+        }))
+
+        // Load one contest for editing (creator owner, or admin).
+        app.get('/editContest/:id', verifyToken, asyncHandler(async (req, res) => {
+            const contest = await contestsCollection.findOne({ _id: toObjectId(req.params.id, 'contest id') })
+            if (!contest) return res.status(404).send({ message: 'Contest not found' })
+            if (!canManageContest(req, contest)) {
+                return res.status(403).send({ message: 'Forbidden access' })
+            }
+            res.send(contest)
+        }))
+
+        // My created contests (creator, self only).
+        app.get('/myContest/:email', verifyToken, asyncHandler(async (req, res) => {
+            const { email } = req.params
+            if (!isSelfOrAdmin(req, email)) {
+                return res.status(403).send({ message: 'Forbidden access' })
+            }
+            const query = { creatorEmail: email }
+            const result = await contestsCollection.find(query).sort({ _id: -1 }).toArray()
+            res.send(result)
+        }))
+
+        // Update a contest — admin (approve/reject/comment) OR the owning
+        // creator (edit contest content). Only admins may change status.
+        app.patch('/contests/update/:id', verifyToken, assertActive, asyncHandler(async (req, res) => {
+            const contest = await contestsCollection.findOne({ _id: toObjectId(req.params.id, 'contest id') })
+            if (!contest) return res.status(404).send({ message: 'Contest not found' })
+            if (!canManageContest(req, contest)) {
+                return res.status(403).send({ message: 'Forbidden access' })
+            }
+            const body = { ...req.body }
+            // Protect fields that must never be written through this endpoint.
+            delete body._id
+            delete body.participation
+            delete body.creatorEmail
+            delete body.creatorName
+            delete body.creatorImg
+            // Moderation: only an admin may move a contest through the review
+            // states (Pending / Accepted / …). Creators can edit content, but a
+            // status they send is ignored so they cannot self-approve.
+            if (body.status && req.dbUser?.role !== 'admin') {
+                delete body.status
+            }
+            if (body.deadline) {
+                const deadline = toDate(body.deadline)
+                body.deadline = deadline ? deadline.toISOString() : null
+            }
+            const result = await contestsCollection.updateOne({ _id: contest._id }, { $set: body })
+            res.send(result)
+        }))
+
+        // Delete a contest — admin OR the owning creator.
+        app.delete('/contests/delete/:id', verifyToken, asyncHandler(async (req, res) => {
+            const contest = await contestsCollection.findOne({ _id: toObjectId(req.params.id, 'contest id') })
+            if (!contest) return res.status(404).send({ message: 'Contest not found' })
+            if (!canManageContest(req, contest)) {
+                return res.status(403).send({ message: 'Forbidden access' })
+            }
+            const result = await contestsCollection.deleteOne({ _id: contest._id })
+            res.send(result)
+        }))
+
+        // -------------------------------------------------------------------
+        // Task submissions
+        // -------------------------------------------------------------------
+
+        // Submissions for the requesting creator's contests (or all, for admin).
+        app.get('/submittedTask', verifyToken, asyncHandler(async (req, res) => {
+            if (req.dbUser?.role === 'admin') {
+                const result = await taskSubmitsCollection.find().sort({ _id: -1 }).toArray()
+                return res.send(result)
+            }
+            if (req.dbUser?.role === 'creator') {
+                const myContests = await contestsCollection
+                    .find({ creatorEmail: req.dbUser.email })
+                    .project({ _id: 1 })
+                    .toArray()
+                const ids = myContests.map(c => String(c._id))
+                if (ids.length === 0) return res.send([])
+                const result = await taskSubmitsCollection.find({ contestId: { $in: ids } }).sort({ _id: -1 }).toArray()
+                return res.send(result)
+            }
+            res.send([])
+        }))
+
+        // A participant submits their task answer for a contest they joined.
+        app.post('/submittedTask', verifyToken, assertActive, asyncHandler(async (req, res) => {
+            const { contestId, answer } = req.body || {}
+            if (!contestId) throw httpError(400, 'Contest id is required')
+            if (!answer?.trim()) throw httpError(400, 'Answer is required')
+
+            const contest = await contestsCollection.findOne({ _id: toObjectId(contestId, 'contest id') })
+            if (!contest) return res.status(404).send({ message: 'Contest not found' })
+            if (contest.status !== 'Accepted') throw httpError(400, 'This contest is not open for submission')
+            if (contest.contestResult === 'Declared Winner') throw httpError(400, 'Winner already declared')
+            const deadline = toDate(contest.deadline)
+            if (deadline && deadline.getTime() < Date.now()) throw httpError(400, 'Submission deadline has passed')
+
+            // Only users who actually paid to join may submit.
+            const payment = await paymentsCollection.findOne({
+                participantEmail: req.dbUser.email,
+                contestId: String(contestId),
+                status: 'Success',
+            })
+            if (!payment) throw httpError(403, 'You must join this contest before submitting')
+
+            const doc = {
+                answer: String(answer).slice(0, 2000),
+                participantEmail: req.dbUser.email,
+                participantName: req.body.participantName || req.dbUser.name,
+                participantImg: req.body.participantImg || '',
+                contestId: String(contestId),
+                contestName: contest.contestName,
+                prize: contest.prize,
+                submittedAt: new Date(),
+            }
+            const result = await taskSubmitsCollection.insertOne(doc)
+            res.send(result)
+        }))
+
+        // Submissions + contest for one contest (creator owner, or admin).
+        app.get('/contestSubmitDetails/:id', verifyToken, asyncHandler(async (req, res) => {
+            const contest = await contestsCollection.findOne({ _id: toObjectId(req.params.id, 'contest id') })
+            if (!contest) return res.status(404).send({ message: 'Contest not found' })
+            if (!canManageContest(req, contest)) {
+                return res.status(403).send({ message: 'Forbidden access' })
+            }
+            const submissions = await taskSubmitsCollection
+                .find({ contestId: String(req.params.id) })
+                .sort({ _id: -1 })
+                .toArray()
+            res.send({ contest, submissions })
+        }))
+
+        // Declare the winner for a contest (creator owner, or admin). Marks the
+        // single winning submission and the contest; other submissions are left
+        // untouched. Only one winner per contest.
+        app.patch('/declareWin', verifyToken, assertActive, asyncHandler(async (req, res) => {
+            const id = req.query.id
+            if (!id) throw httpError(400, 'Contest id is required')
+            const { submissionId, winnerEmail, winnerName, winnerImg } = req.body || {}
+            if (!submissionId || !winnerEmail) throw httpError(400, 'Winner information is required')
+
+            const contest = await contestsCollection.findOne({ _id: toObjectId(id, 'contest id') })
+            if (!contest) return res.status(404).send({ message: 'Contest not found' })
+            if (!canManageContest(req, contest)) {
+                return res.status(403).send({ message: 'Forbidden access' })
+            }
+            if (contest.contestResult === 'Declared Winner') {
+                throw httpError(400, 'A winner has already been declared for this contest')
+            }
+
+            const winningSub = await taskSubmitsCollection.findOne({
+                _id: toObjectId(submissionId, 'submission id'),
+                contestId: String(id),
+            })
+            if (!winningSub) return res.status(404).send({ message: 'Submission not found' })
+
+            const declaredAt = new Date()
+            await taskSubmitsCollection.updateOne(
+                { _id: winningSub._id },
+                { $set: { contestResult: 'Declared Winner', winnerEmail, winnerName, winnerImg, declaredAt } }
+            )
+            const result = await contestsCollection.updateOne(
+                { _id: contest._id },
+                {
+                    $set: {
+                        contestResult: 'Declared Winner',
+                        winnerEmail,
+                        winnerName,
+                        winnerImg,
+                        winnerSubId: String(submissionId),
+                        declaredAt,
+                    },
+                }
+            )
+            res.send(result)
+        }))
+
+        // Contests the current user has won (self or admin).
+        app.get('/winningContest', verifyToken, asyncHandler(async (req, res) => {
+            const email = req.query.email
+            if (!email) throw httpError(400, 'Email is required')
+            if (!isSelfOrAdmin(req, email)) {
+                return res.status(403).send({ message: 'Forbidden access' })
+            }
+            const result = await contestsCollection.find({ winnerEmail: email }).sort({ _id: -1 }).toArray()
+            res.send(result)
+        }))
+
+        // -------------------------------------------------------------------
+        // Payments
+        // -------------------------------------------------------------------
+
+        // Create a Stripe PaymentIntent (or a free-join marker) for entering a
+        // contest. The amount is ALWAYS derived from the contest's stored entry
+        // fee on the server, never from the client.
+        app.post('/create-payment-intent', verifyToken, assertActive, asyncHandler(async (req, res) => {
+            const { contestId } = req.body || {}
+            if (!contestId) throw httpError(400, 'Contest id is required')
+
+            const contest = await contestsCollection.findOne({ _id: toObjectId(contestId, 'contest id') })
+            if (!contest) return res.status(404).send({ message: 'Contest not found' })
+            if (contest.status !== 'Accepted') throw httpError(400, 'This contest is not open for entry')
+            if (contest.contestResult === 'Declared Winner') throw httpError(400, 'Winner already declared')
+            const deadline = toDate(contest.deadline)
+            if (deadline && deadline.getTime() < Date.now()) throw httpError(400, 'Entry deadline has passed')
+
+            const alreadyRegistered = await paymentsCollection.findOne({
+                participantEmail: req.dbUser.email,
+                contestId: String(contestId),
+                status: 'Success',
+            })
+            if (alreadyRegistered) {
+                return res.status(409).send({ message: 'You are already registered for this contest' })
+            }
+
+            const entryFee = Number(contest.entryFee) || 0
+            if (entryFee <= 0) {
+                return res.send({ free: true, contestId: String(contestId) })
+            }
+            if (Math.round(entryFee * 100) < 50) throw httpError(400, 'Entry fee is too small to process')
+
+            const paymentIntent = await stripe.paymentIntents.create({
+                amount: Math.round(entryFee * 100),
+                currency: 'usd',
+                automatic_payment_methods: { enabled: true },
+                metadata: { contestId: String(contestId), email: req.dbUser.email },
+            })
+            res.send({ clientSecret: paymentIntent.client_secret, contestId: String(contestId) })
+        }))
+
+        // Record a successful registration. For paid contests the server
+        // verifies the Stripe PaymentIntent actually succeeded for the right
+        // amount and contest before inserting the payment.
+        app.post('/payments', verifyToken, assertActive, asyncHandler(async (req, res) => {
+            const { contestId, paymentIntentId } = req.body || {}
+            if (!contestId) throw httpError(400, 'Contest id is required')
+
+            const contest = await contestsCollection.findOne({ _id: toObjectId(contestId, 'contest id') })
+            if (!contest) return res.status(404).send({ message: 'Contest not found' })
+            if (contest.status !== 'Accepted') throw httpError(400, 'This contest is not open for entry')
+            if (contest.contestResult === 'Declared Winner') throw httpError(400, 'Winner already declared')
+
+            const entryFee = Number(contest.entryFee) || 0
+            let transactionId = 'FREE'
+
+            if (entryFee > 0) {
+                if (!paymentIntentId) throw httpError(400, 'Payment confirmation is required')
+                const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId)
+                const paidCents = Math.round(entryFee * 100)
+                const ok =
+                    paymentIntent?.status === 'succeeded' &&
+                    paymentIntent?.amount === paidCents &&
+                    paymentIntent?.metadata?.contestId === String(contestId) &&
+                    paymentIntent?.metadata?.email === req.dbUser.email
+                if (!ok) throw httpError(400, 'Payment could not be verified')
+                transactionId = paymentIntentId
+            }
+
+            const doc = {
+                participantEmail: req.dbUser.email,
+                participantName: req.dbUser.name || req.body.participantName || '',
+                prize: contest.prize,
+                entryFee,
+                transactionId,
+                date: new Date(),
+                contestId: String(contestId),
+                contestName: contest.contestName,
+                task: contest.taskSubmited,
+                status: 'Success',
+            }
+
+            try {
+                const result = await paymentsCollection.insertOne(doc)
+                await contestsCollection.updateOne({ _id: contest._id }, { $inc: { participation: 1 } })
+                res.send(result)
+            } catch (error) {
+                if (error?.code === 11000) {
+                    return res.status(409).send({ message: 'You are already registered for this contest' })
+                }
+                throw error
+            }
+        }))
+
+        // A user's payments (self or admin), each enriched with its contest's
+        // current result so the UI can show win/loss/pending accurately.
+        app.get('/payments/:email', verifyToken, asyncHandler(async (req, res) => {
+            const { email } = req.params
+            if (!isSelfOrAdmin(req, email)) {
+                return res.status(403).send({ message: 'Forbidden access' })
+            }
+            const payments = await paymentsCollection.find({ participantEmail: email }).sort({ date: -1 }).toArray()
+            const enriched = await Promise.all(
+                payments.map(async payment => {
+                    let contest = null
+                    if (payment?.contestId && ObjectId.isValid(payment.contestId)) {
+                        contest = await contestsCollection.findOne({ _id: new ObjectId(payment.contestId) })
+                    }
+                    return {
+                        ...payment,
+                        contest: contest
+                            ? {
+                                  status: contest.status,
+                                  contestResult: contest.contestResult,
+                                  winnerEmail: contest.winnerEmail,
+                                  winnerName: contest.winnerName,
+                                  deadline: contest.deadline,
+                                  taskSubmited: contest.taskSubmited,
+                              }
+                            : null,
+                    }
+                })
+            )
+            res.send(enriched)
+        }))
+
+        // 404 for anything unmatched.
+        app.use((req, res) => {
+            res.status(404).send({ message: 'Route not found' })
+        })
+
+        // Centralized error handler — turns thrown errors into JSON responses.
+        // eslint-disable-next-line no-unused-vars
+        app.use((err, req, res, next) => {
+            if (err) console.error(err)
+            const status = err.status || 500
+            res.status(status).send({ message: err.message || 'Internal server error' })
         })
 
         // Send a ping to confirm a successful connection
-        await client.db("admin").command({ ping: 1 });
-        console.log("Pinged your deployment. You successfully connected to MongoDB!");
-    } finally {
-        // await client.close();
+        await client.db('admin').command({ ping: 1 })
+        console.log('Pinged your deployment. You successfully connected to MongoDB!')
+    } catch (err) {
+        console.error(err)
     }
 }
-run().catch(console.dir);
+run()
 
 app.get('/', (req, res) => {
-    const result = "Hello from Contest Corner server";
-    res.send(result)
+    res.send('Hello from Contest Corner server')
 })
+
 app.listen(port, () => {
-    console.log(`Contest Corner server is running on port: ${port}`);
+    console.log(`Contest Corner server is running on port: ${port}`)
 })
