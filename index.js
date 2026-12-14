@@ -93,6 +93,24 @@ const verifyFirebaseIdToken = async idToken => {
 // Escape user input before building a RegExp (prevents ReDoS / bad patterns).
 const escapeRegex = str => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
+// Clean a list of user-supplied URLs: http(s) only, trimmed, de-duplicated, capped.
+const cleanUrls = (value, { max = 3, httpsOnly = false } = {}) => {
+    if (value === undefined || value === null) return []
+    if (!Array.isArray(value)) throw httpError(400, 'Links must be a list')
+    const out = []
+    for (const raw of value) {
+        const text = String(raw || '').trim()
+        if (!text) continue
+        let url
+        try { url = new URL(text) } catch (_) { throw httpError(400, `"${text.slice(0, 40)}" is not a valid link`) }
+        if (!(url.protocol === 'https:' || (!httpsOnly && url.protocol === 'http:'))) throw httpError(400, 'Links must start with https://')
+        if (text.length > 400) throw httpError(400, 'A link is too long')
+        if (!out.includes(url.toString())) out.push(url.toString())
+    }
+    if (out.length > max) throw httpError(400, `You can add at most ${max}`)
+    return out
+}
+
 // middleware
 const corsOptions = {
     origin: ['http://localhost:5173', 'https://contest-corner.web.app', 'https://contest-corner.firebaseapp.com'],
@@ -136,6 +154,10 @@ async function run() {
         try {
             await paymentsCollection.createIndex({ participantEmail: 1, contestId: 1 }, { unique: true, background: true })
         } catch (_) { /* index already present or duplicates exist — runtime guard still applies */ }
+
+        try {
+            await taskSubmitsCollection.createIndex({ participantEmail: 1, contestId: 1 }, { unique: true, background: true })
+        } catch (_) { /* old duplicate submissions exist — runtime upsert still prevents new ones */ }
 
         try {
             await payoutsCollection.createIndex({ contestId: 1 }, { unique: true, background: true })
@@ -666,18 +688,58 @@ async function run() {
             })
             if (!payment) throw httpError(403, 'You must join this contest before submitting')
 
-            const doc = {
-                answer: String(answer).slice(0, 2000),
-                participantEmail: req.dbUser.email,
-                participantName: req.dbUser.name || req.body.participantName || '',
-                participantImg: req.dbUser.img || '',
-                contestId: String(contestId),
-                contestName: contest.contestName,
-                prize: contest.prize,
-                submittedAt: new Date(),
+            const text = String(answer).trim().slice(0, 2000)
+            const links = cleanUrls(req.body.links, { max: 3 })
+            const images = cleanUrls(req.body.images, { max: 3, httpsOnly: true })
+            const now = new Date()
+            const key = { participantEmail: req.dbUser.email, contestId: String(contestId) }
+
+            const save = async () => {
+                const existing = await taskSubmitsCollection.findOne(key)
+                if (existing) {
+                    await taskSubmitsCollection.updateOne(
+                        { _id: existing._id },
+                        { $set: { answer: text, links, images, updatedAt: now }, $inc: { revision: 1 } }
+                    )
+                    return { saved: true, updated: true, id: existing._id }
+                }
+                const result = await taskSubmitsCollection.insertOne({
+                    ...key,
+                    answer: text,
+                    links,
+                    images,
+                    participantName: req.dbUser.name || '',
+                    participantImg: req.dbUser.img || '',
+                    contestName: contest.contestName,
+                    prize: contest.prize,
+                    submittedAt: now,
+                    updatedAt: now,
+                    revision: 1,
+                })
+                return { saved: true, updated: false, id: result.insertedId }
             }
-            const result = await taskSubmitsCollection.insertOne(doc)
-            res.send(result)
+            try {
+                res.send(await save())
+            } catch (error) {
+                // Two quick submits can race past the findOne; the unique index catches it.
+                if (error?.code === 11000) return res.send(await save())
+                throw error
+            }
+        }))
+
+        // Creator/admin feedback + shortlist on one submission.
+        app.patch('/submissions/:id/review', verifyToken, assertActive, asyncHandler(async (req, res) => {
+            const submission = await taskSubmitsCollection.findOne({ _id: toObjectId(req.params.id, 'submission id') })
+            if (!submission) return res.status(404).send({ message: 'Submission not found' })
+            const contest = await contestsCollection.findOne({ _id: new ObjectId(submission.contestId) })
+            if (!contest || !canManageContest(req, contest)) return res.status(403).send({ message: 'Forbidden access' })
+            const update = {}
+            if (req.body?.feedback !== undefined) update.feedback = String(req.body.feedback).trim().slice(0, 500)
+            if (req.body?.shortlisted !== undefined) update.shortlisted = !!req.body.shortlisted
+            if (!Object.keys(update).length) throw httpError(400, 'Nothing to update')
+            update.reviewedAt = new Date()
+            await taskSubmitsCollection.updateOne({ _id: submission._id }, { $set: update })
+            res.send({ saved: true })
         }))
 
         // Submissions + contest for one contest (creator owner, or admin).
@@ -1032,14 +1094,20 @@ async function run() {
                 return res.status(403).send({ message: 'Forbidden access' })
             }
             const payments = await paymentsCollection.find({ participantEmail: email }).sort({ date: -1 }).toArray()
+            const mySubs = await taskSubmitsCollection.find({ participantEmail: email }).toArray()
+            const subByContest = new Map(mySubs.map(x => [x.contestId, x]))
             const enriched = await Promise.all(
                 payments.map(async payment => {
                     let contest = null
                     if (payment?.contestId && ObjectId.isValid(payment.contestId)) {
                         contest = await contestsCollection.findOne({ _id: new ObjectId(payment.contestId) })
                     }
+                    const sub = subByContest.get(String(payment.contestId))
                     return {
                         ...payment,
+                        submission: sub
+                            ? { _id: sub._id, answer: sub.answer, links: sub.links || [], images: sub.images || [], feedback: sub.feedback || '', shortlisted: !!sub.shortlisted, updatedAt: sub.updatedAt || sub.submittedAt }
+                            : null,
                         contest: contest
                             ? {
                                   status: contest.status,
