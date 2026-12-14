@@ -58,3 +58,7 @@ The server logs `Contest Corner server is running on port: 5000` once it starts 
 - **Webhook** `POST /webhooks/stripe` (signature verified with `STRIPE_WEBHOOK_SECRET`) records an entry even if the browser closes after paying, and refunds payments that land after a contest closed. Locally: `stripe listen --forward-to localhost:5000/webhooks/stripe` prints the signing secret to put in `.env`. In production add the endpoint in the Stripe dashboard for `payment_intent.succeeded` and `charge.refunded`.
 - `POST /contests/:id/cancel` cancels a live/closed contest and refunds every entry. `POST /payments/:id/refund` (admin) refunds one entry.
 - Winners get a payout record (`/payouts`, admin). Prizes are paid outside Stripe; an admin marks them paid with a reference.
+
+## Notifications (in-app)
+
+`GET /notifications?limit&unread=true`, `PATCH /notifications/:id/read`, `POST /notifications/read-all`, `DELETE /notifications/:id`. Created best-effort by `notify()` on: contest approved/rejected/cancelled, review needed (admins), creator applications and decisions, new entries and first submissions (hosts), feedback and shortlisting (entrants), winner declared, payout paid, refunds. Deadline reminders (closing in 24h, time to pick a winner) are created lazily when the user next loads their notifications and fire once per contest (`key`). Notifications expire after 90 days.

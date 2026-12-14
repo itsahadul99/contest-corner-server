@@ -148,6 +148,41 @@ async function run() {
         const savedCollection = client.db('contestCornerDB').collection('saved')
         const subscribersCollection = client.db('contestCornerDB').collection('subscribers')
         const payoutsCollection = client.db('contestCornerDB').collection('payouts')
+        const notificationsCollection = client.db('contestCornerDB').collection('notifications')
+
+        // Each index in its own try so one failure cannot skip the others.
+        try { await notificationsCollection.createIndex({ email: 1, createdAt: -1 }, { background: true }) } catch (_) { /* exists */ }
+        // Reminders carry a `key` and fire once per user. Only keyed docs are
+        // constrained (a sparse compound index would still index key-less docs).
+        try { await notificationsCollection.dropIndex('email_1_key_1') } catch (_) { /* never created / already dropped */ }
+        try {
+            await notificationsCollection.createIndex(
+                { email: 1, key: 1 },
+                { name: 'email_key_unique', unique: true, partialFilterExpression: { key: { $exists: true } }, background: true }
+            )
+        } catch (_) { /* exists */ }
+        // Auto-expire after 90 days.
+        try { await notificationsCollection.createIndex({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 90, background: true }) } catch (_) { /* exists */ }
+
+        // In-app notifications. Best effort: a failure here must never break the
+        // action that triggered it, so errors are swallowed (and logged).
+        const notify = async (email, { type, title, body = '', link = '', key }) => {
+            if (!email) return
+            try {
+                const doc = { email, type, title, body: String(body).slice(0, 300), link, read: false, createdAt: new Date() }
+                if (key) doc.key = key
+                await notificationsCollection.insertOne(doc)
+            } catch (err) {
+                if (err?.code !== 11000) console.error('notify failed:', err.message) // 11000 = already sent (key)
+            }
+        }
+        const notifyMany = async (emails, payload) => {
+            await Promise.all([...new Set(emails.filter(Boolean))].map(e => notify(e, payload)))
+        }
+        const notifyAdmins = async payload => {
+            const admins = await usersCollection.find({ role: 'admin' }).project({ email: 1 }).toArray()
+            await notifyMany(admins.map(a => a.email), payload)
+        }
 
         // Best-effort uniqueness so one user cannot register twice for a
         // contest. Ignored when the index already exists (old duplicate data).
@@ -290,6 +325,7 @@ async function run() {
                 { email: req.dbUser.email },
                 { $set: { creatorRequest: { status: 'pending', note, requestedAt: new Date() } } }
             )
+            await notifyAdmins({ type: 'creator_application', title: 'New creator application', body: `${req.dbUser.name || req.dbUser.email} wants to host contests`, link: '/dashboard/manageUser' })
             res.send({ status: 'pending' })
         }))
 
@@ -299,6 +335,9 @@ async function run() {
                 { email: req.params.email, 'creatorRequest.status': 'pending' },
                 { $set: { 'creatorRequest.status': 'rejected', 'creatorRequest.reviewedAt': new Date() } }
             )
+            if (result.modifiedCount > 0) {
+                await notify(req.params.email, { type: 'creator_declined', title: 'Creator application declined', body: 'You can apply again with more detail.', link: '/dashboard' })
+            }
             res.send(result)
         }))
 
@@ -324,6 +363,9 @@ async function run() {
             const doc = { $set: update }
             if (update.role === 'creator') doc.$set['creatorRequest.status'] = 'approved'
             const result = await usersCollection.updateOne({ email }, doc)
+            if (update.role === 'creator' && result.modifiedCount > 0) {
+                await notify(email, { type: 'creator_approved', title: 'You can now host contests', body: 'Your creator application was approved.', link: '/dashboard/addContest' })
+            }
             res.send(result)
         }))
 
@@ -516,6 +558,9 @@ async function run() {
                 timeStamp: Date.now(),
             }
             const result = await contestsCollection.insertOne(doc)
+            if (doc.status === 'Pending') {
+                await notifyAdmins({ type: 'review_needed', title: 'A contest is waiting for review', body: doc.contestName, link: '/dashboard/manageContest' })
+            }
             res.send(result)
         }))
 
@@ -626,6 +671,14 @@ async function run() {
             if (Object.keys(unset).length) update.$unset = unset
             if (!Object.keys(update).length) throw httpError(400, 'Nothing to update')
             const result = await contestsCollection.updateOne({ _id: contest._id }, update)
+            const cid = String(contest._id)
+            if (isAdmin && body.status === 'Accepted' && contest.creatorEmail !== req.dbUser.email) {
+                await notify(contest.creatorEmail, { type: 'contest_approved', title: 'Your contest is live', body: contest.contestName, link: `/contestDetails/${cid}` })
+            } else if (isAdmin && body.status === 'Rejected' && contest.creatorEmail !== req.dbUser.email) {
+                await notify(contest.creatorEmail, { type: 'contest_rejected', title: 'Your contest was rejected', body: body.rejectionReason, link: `/dashboard/editContest/${cid}` })
+            } else if (body.status === 'Pending') {
+                await notifyAdmins({ type: 'review_needed', title: 'A contest is waiting for review', body: contest.contestName, link: '/dashboard/manageContest' })
+            }
             res.send(result)
         }))
 
@@ -716,6 +769,7 @@ async function run() {
                     updatedAt: now,
                     revision: 1,
                 })
+                await notify(contest.creatorEmail, { type: 'new_submission', title: 'New submission', body: `${req.dbUser.name || req.dbUser.email} submitted to ${contest.contestName}`, link: `/dashboard/contestSubmitDetails/${contest._id}` })
                 return { saved: true, updated: false, id: result.insertedId }
             }
             try {
@@ -739,6 +793,12 @@ async function run() {
             if (!Object.keys(update).length) throw httpError(400, 'Nothing to update')
             update.reviewedAt = new Date()
             await taskSubmitsCollection.updateOne({ _id: submission._id }, { $set: update })
+            if (update.feedback && update.feedback !== (submission.feedback || '')) {
+                await notify(submission.participantEmail, { type: 'feedback', title: 'You got feedback', body: `${contest.contestName}: ${update.feedback}`, link: '/dashboard/myContest' })
+            }
+            if (update.shortlisted === true && !submission.shortlisted) {
+                await notify(submission.participantEmail, { type: 'shortlisted', title: 'You were shortlisted', body: contest.contestName, link: '/dashboard/myContest' })
+            }
             res.send({ saved: true })
         }))
 
@@ -804,6 +864,11 @@ async function run() {
                     },
                 }
             )
+            const entrants = await paymentsCollection.find({ contestId: String(contest._id), status: 'Success' }).project({ participantEmail: 1 }).toArray()
+            await notify(winnerEmail, { type: 'won', title: 'You won!', body: `${contest.contestName}: prize ${Number(contest.prize) || 0} USD`, link: '/dashboard/myWinningContest' })
+            await notifyMany(entrants.map(p => p.participantEmail).filter(e => e !== winnerEmail), {
+                type: 'winner_declared', title: 'Winner announced', body: `${winnerName || 'Someone'} won ${contest.contestName}`, link: '/dashboard/myContest',
+            })
             await payoutsCollection.updateOne(
                 { contestId: String(contest._id) },
                 {
@@ -879,6 +944,7 @@ async function run() {
             try {
                 const result = await paymentsCollection.insertOne(doc)
                 await contestsCollection.updateOne({ _id: contest._id }, { $inc: { participation: 1 } })
+                await notify(contest.creatorEmail, { type: 'new_entry', title: 'New entry', body: `${name || email} joined ${contest.contestName}`, link: `/dashboard/contestSubmitDetails/${contest._id}` })
                 return { created: true, payment: { ...doc, _id: result.insertedId } }
             } catch (error) {
                 if (error?.code === 11000) {
@@ -973,8 +1039,14 @@ async function run() {
             const failed = []
             for (const p of payments) {
                 const r = await refundEntry(p, 'Contest cancelled')
-                if (r.ok) refunded++
+                if (r.ok) {
+                    refunded++
+                    await notify(p.participantEmail, { type: 'refund', title: 'Contest cancelled, you were refunded', body: contest.contestName, link: '/dashboard/payments' })
+                }
                 else failed.push({ email: p.participantEmail, error: r.error })
+            }
+            if (phase !== 'cancelled' && contest.creatorEmail !== req.dbUser.email) {
+                await notify(contest.creatorEmail, { type: 'contest_cancelled', title: 'Your contest was cancelled', body: `${contest.contestName}: ${reason.slice(0, 200)}`, link: '/dashboard/myCreated' })
             }
             res.send({ cancelled: true, refunded, failed })
         }))
@@ -988,6 +1060,7 @@ async function run() {
             if (contest?.winnerEmail === payment.participantEmail) throw httpError(400, 'The winner\'s entry cannot be refunded')
             const r = await refundEntry(payment, String(req.body?.reason || 'Refunded by admin').slice(0, 200))
             if (!r.ok) throw httpError(502, `Stripe could not refund: ${r.error}`)
+            await notify(payment.participantEmail, { type: 'refund', title: 'You were refunded', body: payment.contestName, link: '/dashboard/payments' })
             res.send({ refunded: true })
         }))
 
@@ -1001,11 +1074,13 @@ async function run() {
         app.patch('/payouts/:id/paid', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
             const reference = String(req.body?.reference || '').trim()
             if (reference.length < 3) throw httpError(400, 'Add a payment reference (at least 3 characters)')
+            const pending = await payoutsCollection.findOne({ _id: toObjectId(req.params.id, 'payout id'), status: 'pending' })
             const result = await payoutsCollection.updateOne(
                 { _id: toObjectId(req.params.id, 'payout id'), status: 'pending' },
                 { $set: { status: 'paid', reference: reference.slice(0, 100), paidAt: new Date(), paidBy: req.dbUser.email } }
             )
             if (!result.matchedCount) throw httpError(404, 'Pending payout not found')
+            await notify(pending.winnerEmail, { type: 'payout_paid', title: 'Your prize was paid', body: `${pending.contestName}: reference ${reference.slice(0, 100)}`, link: '/dashboard/myWinningContest' })
             res.send(result)
         }))
 
@@ -1166,6 +1241,69 @@ async function run() {
             if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw httpError(400, 'Please enter a valid email address')
             await subscribersCollection.updateOne({ email }, { $setOnInsert: { email, createdAt: new Date() } }, { upsert: true })
             res.send({ subscribed: true })
+        }))
+
+        // -------------------------------------------------------------------
+        // Notifications (in-app)
+        // -------------------------------------------------------------------
+
+        // Deadline-driven reminders have no triggering request, so they are
+        // created lazily the next time the person checks. `key` makes each one fire once.
+        const syncReminders = async user => {
+            const now = new Date()
+            const soon = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString()
+            // Entrants: closing within 24h and nothing submitted yet.
+            const mine = await paymentsCollection.find({ participantEmail: user.email, status: 'Success' }).project({ contestId: 1 }).toArray()
+            const ids = mine.filter(p => ObjectId.isValid(p.contestId)).map(p => new ObjectId(p.contestId))
+            if (ids.length) {
+                const closing = await contestsCollection.find({
+                    _id: { $in: ids }, status: 'Accepted', contestResult: { $ne: 'Declared Winner' },
+                    deadline: { $gt: now.toISOString(), $lte: soon },
+                }).toArray()
+                if (closing.length) {
+                    const done = new Set((await taskSubmitsCollection.find({ participantEmail: user.email, contestId: { $in: closing.map(c => String(c._id)) } }).project({ contestId: 1 }).toArray()).map(x => x.contestId))
+                    for (const c of closing.filter(c => !done.has(String(c._id)))) {
+                        await notify(user.email, { type: 'closing_soon', key: `closing:${c._id}`, title: 'Closing within 24 hours', body: `${c.contestName}: you have not submitted yet`, link: '/dashboard/myContest' })
+                    }
+                }
+            }
+            // Hosts: deadline passed, winner still to pick.
+            if (user.role === 'creator' || user.role === 'admin') {
+                const due = await contestsCollection.find({
+                    creatorEmail: user.email, status: 'Accepted', contestResult: { $ne: 'Declared Winner' },
+                    deadline: { $lt: now.toISOString() }, participation: { $gt: 0 },
+                }).toArray()
+                for (const c of due) {
+                    await notify(user.email, { type: 'winner_due', key: `winner-due:${c._id}`, title: 'Time to pick a winner', body: `${c.contestName} has closed`, link: `/dashboard/contestSubmitDetails/${c._id}` })
+                }
+            }
+        }
+
+        app.get('/notifications', verifyToken, asyncHandler(async (req, res) => {
+            try { await syncReminders(req.dbUser) } catch (err) { console.error('reminders failed:', err.message) }
+            const limit = Math.min(Math.max(parseInt(req.query.limit) || 30, 1), 100)
+            const filter = { email: req.dbUser.email }
+            if (req.query.unread === 'true') filter.read = false
+            const [items, unread] = await Promise.all([
+                notificationsCollection.find(filter).sort({ createdAt: -1 }).limit(limit).toArray(),
+                notificationsCollection.countDocuments({ email: req.dbUser.email, read: false }),
+            ])
+            res.send({ items, unread })
+        }))
+
+        app.post('/notifications/read-all', verifyToken, asyncHandler(async (req, res) => {
+            const result = await notificationsCollection.updateMany({ email: req.dbUser.email, read: false }, { $set: { read: true } })
+            res.send({ updated: result.modifiedCount })
+        }))
+
+        app.patch('/notifications/:id/read', verifyToken, asyncHandler(async (req, res) => {
+            await notificationsCollection.updateOne({ _id: toObjectId(req.params.id, 'notification id'), email: req.dbUser.email }, { $set: { read: true } })
+            res.send({ read: true })
+        }))
+
+        app.delete('/notifications/:id', verifyToken, asyncHandler(async (req, res) => {
+            await notificationsCollection.deleteOne({ _id: toObjectId(req.params.id, 'notification id'), email: req.dbUser.email })
+            res.send({ deleted: true })
         }))
 
         // -------------------------------------------------------------------
