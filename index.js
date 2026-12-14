@@ -113,6 +113,9 @@ async function run() {
             next()
         }
 
+        const verifyAnyRole = (...roles) => (req, res, next) =>
+            roles.includes(req.dbUser?.role) ? next() : res.status(403).send({ message: 'Forbidden access' })
+
         const verifyRole = role => (req, res, next) =>
             req.dbUser?.role === role ? next() : res.status(403).send({ message: 'Forbidden access' })
 
@@ -362,7 +365,7 @@ async function run() {
 
         // Create a contest (creator, not blocked). Creator identity is taken
         // from the token, never from the request body.
-        app.post('/addContest', verifyToken, assertActive, verifyRole('creator'), asyncHandler(async (req, res) => {
+        app.post('/addContest', verifyToken, assertActive, verifyAnyRole('creator', 'admin'), asyncHandler(async (req, res) => {
             const contestData = req.body
             const entryFee = Number(contestData?.entryFee) || 0
             const prize = Number(contestData?.prize) || 0
@@ -384,7 +387,8 @@ async function run() {
                 creatorImg: req.dbUser.img || contestData.creatorImg || '',
                 creatorName: req.dbUser.name || contestData.creatorName || '',
                 participation: 0,
-                status: 'Pending',
+                // Admin-created contests skip the review queue.
+                status: req.dbUser.role === 'admin' ? 'Accepted' : 'Pending',
                 timeStamp: Date.now(),
             }
             const result = await contestsCollection.insertOne(doc)
