@@ -33,6 +33,25 @@ const toObjectId = (id, label = 'id') => {
 const verifyTokenAsync = promisify(jwt.verify)
 
 // ---------------------------------------------------------------------------
+// Contest lifecycle. `status` is the moderation state (Draft / Pending /
+// Accepted / Rejected); `phase` is the derived, user-facing state. Closing at
+// the deadline is derived, so it never depends on a cron job running.
+//   draft -> review -> live -> closed -> completed        (rejected: edit => review)
+// ---------------------------------------------------------------------------
+const phaseOf = c => {
+    if (!c) return 'unknown'
+    if (c.status === 'Draft') return 'draft'
+    if (c.status === 'Pending') return 'review'
+    if (c.status === 'Rejected') return 'rejected'
+    if (c.contestResult === 'Declared Winner') return 'completed'
+    const d = c.deadline ? new Date(c.deadline) : null
+    if (d && !isNaN(d.getTime()) && d.getTime() < Date.now()) return 'closed'
+    return 'live'
+}
+const withPhase = c => (c ? { ...c, phase: phaseOf(c) } : c)
+const PUBLIC_PHASES = ['live', 'closed', 'completed']
+
+// ---------------------------------------------------------------------------
 // Firebase ID-token verification. /jwt and /user used to trust whatever email
 // the caller sent, so anyone could mint a token for any account (admin
 // included). Now the caller must present a Firebase ID token and the email is
@@ -331,7 +350,7 @@ async function run() {
                 contestsCollection.find(filter).sort(sort).skip(page * size).limit(size).toArray(),
                 contestsCollection.countDocuments(filter),
             ])
-            res.send({ data, totalCount })
+            res.send({ data: data.map(withPhase), totalCount })
         }))
 
         // Tag search used by the homepage hero. Returns accepted matches only.
@@ -346,7 +365,7 @@ async function run() {
         // All contests regardless of status (admin contest management only).
         app.get('/contests/all', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
             const result = await contestsCollection.find().sort({ _id: -1 }).toArray()
-            res.send(result)
+            res.send(result.map(withPhase))
         }))
 
         // Most-participated accepted contests for the public homepage.
@@ -362,15 +381,16 @@ async function run() {
         // Single public contest (details page).
         app.get('/contestDetails/:id', asyncHandler(async (req, res) => {
             const result = await contestsCollection.findOne({ _id: toObjectId(req.params.id, 'contest id') })
-            if (!result) return res.status(404).send({ message: 'Contest not found' })
-            res.send(result)
+            // Drafts, contests under review and rejected ones are not public.
+            if (!result || !PUBLIC_PHASES.includes(phaseOf(result))) return res.status(404).send({ message: 'Contest not found' })
+            res.send(withPhase(result))
         }))
 
         // Public metadata used by the payment page loader.
         app.get('/payment/:id', asyncHandler(async (req, res) => {
             const result = await contestsCollection.findOne({ _id: toObjectId(req.params.id, 'contest id') })
-            if (!result) return res.status(404).send({ message: 'Contest not found' })
-            res.send(result)
+            if (!result || !PUBLIC_PHASES.includes(phaseOf(result))) return res.status(404).send({ message: 'Contest not found' })
+            res.send(withPhase(result))
         }))
 
         // Latest declared winner (public homepage).
@@ -445,6 +465,7 @@ async function run() {
             if (!contestData?.contestName?.trim()) throw httpError(400, 'Contest name is required')
             if (prize <= 0) throw httpError(400, 'Prize must be greater than 0')
             if (deadline && deadline.getTime() <= Date.now()) throw httpError(400, 'Deadline must be in the future')
+            if (!contestData.draft && !deadline) throw httpError(400, 'A deadline is required')
 
             const doc = {
                 contestName: contestData.contestName.trim(),
@@ -460,7 +481,7 @@ async function run() {
                 creatorName: req.dbUser.name || contestData.creatorName || '',
                 participation: 0,
                 // Admin-created contests skip the review queue.
-                status: req.dbUser.role === 'admin' ? 'Accepted' : 'Pending',
+                status: contestData.draft ? 'Draft' : req.dbUser.role === 'admin' ? 'Accepted' : 'Pending',
                 timeStamp: Date.now(),
             }
             const result = await contestsCollection.insertOne(doc)
@@ -474,7 +495,7 @@ async function run() {
             if (!canManageContest(req, contest)) {
                 return res.status(403).send({ message: 'Forbidden access' })
             }
-            res.send(contest)
+            res.send(withPhase(contest))
         }))
 
         // My created contests (creator, self only).
@@ -485,7 +506,7 @@ async function run() {
             }
             const query = { creatorEmail: email }
             const result = await contestsCollection.find(query).sort({ _id: -1 }).toArray()
-            res.send(result)
+            res.send(result.map(withPhase))
         }))
 
         // Update a contest — admin (approve/reject/comment) OR the owning
@@ -496,24 +517,83 @@ async function run() {
             if (!canManageContest(req, contest)) {
                 return res.status(403).send({ message: 'Forbidden access' })
             }
+            const isAdmin = req.dbUser?.role === 'admin'
+            const phase = phaseOf(contest)
             const body = { ...req.body }
+            const unset = {}
+            const submitForReview = body.submitForReview === true
             // Protect fields that must never be written through this endpoint.
-            delete body._id
-            delete body.participation
-            delete body.creatorEmail
-            delete body.creatorName
-            delete body.creatorImg
-            // Moderation: only an admin may move a contest through the review
-            // states (Pending / Accepted / …). Creators can edit content, but a
-            // status they send is ignored so they cannot self-approve.
-            if (body.status && req.dbUser?.role !== 'admin') {
-                delete body.status
+            for (const k of ['_id', 'participation', 'creatorEmail', 'creatorName', 'creatorImg', 'submitForReview',
+                'reviewedAt', 'reviewedBy', 'contestResult', 'winnerEmail', 'winnerName', 'winnerImg', 'winnerSubId', 'declaredAt', 'phase']) delete body[k]
+
+            // ---- Moderation (admin only): Accepted / Rejected, with a reason ----
+            if (body.status !== undefined) {
+                if (!isAdmin) delete body.status // creators cannot self-approve
+                else {
+                    if (!['Accepted', 'Rejected'].includes(body.status)) throw httpError(400, 'Invalid status')
+                    if (phase === 'draft') throw httpError(400, 'Drafts have not been submitted for review')
+                    if (body.status === 'Rejected') {
+                        const reason = String(body.rejectionReason || '').trim()
+                        if (reason.length < 10) throw httpError(400, 'Please give the creator a reason (at least 10 characters)')
+                        if ((contest.participation || 0) > 0) throw httpError(400, 'This contest already has entries, so it cannot be rejected')
+                        body.rejectionReason = reason.slice(0, 500)
+                    } else {
+                        unset.rejectionReason = ''
+                    }
+                    body.reviewedAt = new Date()
+                    body.reviewedBy = req.dbUser.email
+                }
+            } else {
+                delete body.rejectionReason
             }
-            if (body.deadline) {
+
+            // ---- Content edits ----
+            const touchesContent = ['contestName', 'tags', 'prize', 'entryFee', 'img', 'description', 'deadline', 'taskSubmited'].some(k => body[k] !== undefined)
+            if (touchesContent && ['closed', 'completed'].includes(phase)) {
+                throw httpError(400, 'A closed contest can no longer be edited')
+            }
+            if (body.contestName !== undefined && !String(body.contestName).trim()) throw httpError(400, 'Contest name is required')
+            if (body.prize !== undefined) {
+                body.prize = Number(body.prize)
+                if (!(body.prize > 0)) throw httpError(400, 'Prize must be greater than 0')
+            }
+            if (body.entryFee !== undefined) {
+                body.entryFee = Number(body.entryFee)
+                if (!(body.entryFee >= 0)) throw httpError(400, 'Entry fee cannot be negative')
+            }
+            if (body.deadline !== undefined) {
                 const deadline = toDate(body.deadline)
-                body.deadline = deadline ? deadline.toISOString() : null
+                if (!deadline) throw httpError(400, 'Invalid deadline')
+                if (deadline.getTime() <= Date.now()) throw httpError(400, 'Deadline must be in the future')
+                body.deadline = deadline.toISOString()
             }
-            const result = await contestsCollection.updateOne({ _id: contest._id }, { $set: body })
+            // Once people have paid in, the terms they agreed to are locked:
+            // prize and fee cannot change, and the deadline can only move later.
+            if ((contest.participation || 0) > 0) {
+                if (body.prize !== undefined && body.prize !== Number(contest.prize)) throw httpError(400, 'The prize cannot change after people have entered')
+                if (body.entryFee !== undefined && body.entryFee !== Number(contest.entryFee)) throw httpError(400, 'The entry fee cannot change after people have entered')
+                if (body.deadline && contest.deadline && new Date(body.deadline) < new Date(contest.deadline)) {
+                    throw httpError(400, 'The deadline can only be extended once people have entered')
+                }
+            }
+
+            // ---- Review workflow for the owner ----
+            // Submitting a draft, or editing a rejected contest, sends it back to review.
+            if (!isAdmin || contest.creatorEmail === req.dbUser.email) {
+                if (submitForReview && phase === 'draft') {
+                    if (!contest.deadline && !body.deadline) throw httpError(400, 'Add a deadline before submitting for review')
+                    body.status = 'Pending'
+                } else if (phase === 'rejected' && touchesContent) {
+                    body.status = 'Pending'
+                    unset.rejectionReason = ''
+                }
+            }
+
+            const update = {}
+            if (Object.keys(body).length) update.$set = body
+            if (Object.keys(unset).length) update.$unset = unset
+            if (!Object.keys(update).length) throw httpError(400, 'Nothing to update')
+            const result = await contestsCollection.updateOne({ _id: contest._id }, update)
             res.send(result)
         }))
 
@@ -523,6 +603,10 @@ async function run() {
             if (!contest) return res.status(404).send({ message: 'Contest not found' })
             if (!canManageContest(req, contest)) {
                 return res.status(403).send({ message: 'Forbidden access' })
+            }
+            const entries = await paymentsCollection.countDocuments({ contestId: String(contest._id) })
+            if (entries > 0 || (contest.participation || 0) > 0) {
+                throw httpError(400, 'This contest has entries and cannot be deleted')
             }
             const result = await contestsCollection.deleteOne({ _id: contest._id })
             res.send(result)
@@ -575,8 +659,8 @@ async function run() {
             const doc = {
                 answer: String(answer).slice(0, 2000),
                 participantEmail: req.dbUser.email,
-                participantName: req.body.participantName || req.dbUser.name,
-                participantImg: req.body.participantImg || '',
+                participantName: req.dbUser.name || req.body.participantName || '',
+                participantImg: req.dbUser.img || '',
                 contestId: String(contestId),
                 contestName: contest.contestName,
                 prize: contest.prize,
@@ -606,8 +690,8 @@ async function run() {
         app.patch('/declareWin', verifyToken, assertActive, asyncHandler(async (req, res) => {
             const id = req.query.id
             if (!id) throw httpError(400, 'Contest id is required')
-            const { submissionId, winnerEmail, winnerName, winnerImg } = req.body || {}
-            if (!submissionId || !winnerEmail) throw httpError(400, 'Winner information is required')
+            const { submissionId } = req.body || {}
+            if (!submissionId) throw httpError(400, 'Choose a submission to declare the winner')
 
             const contest = await contestsCollection.findOne({ _id: toObjectId(id, 'contest id') })
             if (!contest) return res.status(404).send({ message: 'Contest not found' })
@@ -617,6 +701,8 @@ async function run() {
             if (contest.contestResult === 'Declared Winner') {
                 throw httpError(400, 'A winner has already been declared for this contest')
             }
+            if (contest.status !== 'Accepted') throw httpError(400, 'Only a live contest can have a winner')
+            if (phaseOf(contest) !== 'closed') throw httpError(400, 'You can declare a winner once the deadline has passed')
 
             const winningSub = await taskSubmitsCollection.findOne({
                 _id: toObjectId(submissionId, 'submission id'),
@@ -624,6 +710,10 @@ async function run() {
             })
             if (!winningSub) return res.status(404).send({ message: 'Submission not found' })
 
+            // The winner is whoever made the chosen submission — never taken from the request.
+            const winnerEmail = winningSub.participantEmail
+            const winnerName = winningSub.participantName
+            const winnerImg = winningSub.participantImg || ''
             const declaredAt = new Date()
             await taskSubmitsCollection.updateOne(
                 { _id: winningSub._id },
@@ -883,6 +973,8 @@ async function run() {
                 return res.send({
                     role, total: mine.length, accepted: accepted.length,
                     pending: mine.filter(c => c.status === 'Pending').length,
+                    drafts: mine.filter(c => c.status === 'Draft').length,
+                    rejected: mine.filter(c => c.status === 'Rejected').length,
                     participants, revenue, awaitingWinner, top, participant,
                 })
             }
