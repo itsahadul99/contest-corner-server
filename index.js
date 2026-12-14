@@ -817,8 +817,8 @@ async function run() {
         // Centralized error handler — turns thrown errors into JSON responses.
         // eslint-disable-next-line no-unused-vars
         app.use((err, req, res, next) => {
-            if (err) console.error(err)
             const status = err.status || 500
+            if (status >= 500) console.error(err)
             res.status(status).send({ message: err.message || 'Internal server error' })
         })
 
