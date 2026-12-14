@@ -32,6 +32,43 @@ const toObjectId = (id, label = 'id') => {
 
 const verifyTokenAsync = promisify(jwt.verify)
 
+// ---------------------------------------------------------------------------
+// Firebase ID-token verification. /jwt and /user used to trust whatever email
+// the caller sent, so anyone could mint a token for any account (admin
+// included). Now the caller must present a Firebase ID token and the email is
+// taken from the verified token — verified against Google's public keys, no
+// service account needed.
+// ---------------------------------------------------------------------------
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID
+let certCache = { certs: null, expires: 0 }
+const getFirebaseCerts = async () => {
+    if (certCache.certs && Date.now() < certCache.expires) return certCache.certs
+    const res = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com')
+    if (!res.ok) throw httpError(503, 'Could not reach the sign-in provider')
+    const maxAge = /max-age=(\d+)/.exec(res.headers.get('cache-control') || '')?.[1]
+    certCache = { certs: await res.json(), expires: Date.now() + (Number(maxAge) || 3600) * 1000 }
+    return certCache.certs
+}
+const verifyFirebaseIdToken = async idToken => {
+    if (!FIREBASE_PROJECT_ID) throw httpError(500, 'Server is missing FIREBASE_PROJECT_ID')
+    if (typeof idToken !== 'string' || !idToken) throw httpError(401, 'Unauthorized access')
+    const kid = jwt.decode(idToken, { complete: true })?.header?.kid
+    const cert = kid ? (await getFirebaseCerts())[kid] : null
+    if (!cert) throw httpError(401, 'Unauthorized access')
+    let payload
+    try {
+        payload = jwt.verify(idToken, cert, {
+            algorithms: ['RS256'],
+            audience: FIREBASE_PROJECT_ID,
+            issuer: `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`,
+        })
+    } catch (_) {
+        throw httpError(401, 'Unauthorized access')
+    }
+    if (!payload?.email) throw httpError(401, 'Unauthorized access')
+    return payload
+}
+
 // Escape user input before building a RegExp (prevents ReDoS / bad patterns).
 const escapeRegex = str => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -133,8 +170,8 @@ async function run() {
         // -------------------------------------------------------------------
 
         app.post('/jwt', asyncHandler(async (req, res) => {
-            const user = req.body || {}
-            const token = jwt.sign(user, process.env.ACCESS_TOKEN_SECRETS, { expiresIn: '2h' })
+            const verified = await verifyFirebaseIdToken(req.body?.idToken)
+            const token = jwt.sign({ email: verified.email }, process.env.ACCESS_TOKEN_SECRETS, { expiresIn: '2h' })
             res.send({ token })
         }))
 
@@ -144,8 +181,8 @@ async function run() {
 
         // Create the user on first sign-in, or return the existing profile.
         app.put('/user', asyncHandler(async (req, res) => {
-            const user = req.body
-            if (!user?.email) throw httpError(400, 'Email is required')
+            const verified = await verifyFirebaseIdToken(req.body?.idToken)
+            const user = { ...req.body, email: verified.email }
             const isExist = await usersCollection.findOne({ email: user.email })
             if (isExist) return res.send(isExist)
             const result = await usersCollection.updateOne(
@@ -194,14 +231,49 @@ async function run() {
             res.send(result)
         }))
 
+        // Anyone can apply to host contests; an admin approves (see PATCH above).
+        app.post('/creator-request', verifyToken, assertActive, asyncHandler(async (req, res) => {
+            if (req.dbUser.role !== 'user') throw httpError(400, 'Your account can already host contests')
+            if (req.dbUser.creatorRequest?.status === 'pending') throw httpError(400, 'Your application is already pending')
+            const note = String(req.body?.note || '').trim().slice(0, 500)
+            await usersCollection.updateOne(
+                { email: req.dbUser.email },
+                { $set: { creatorRequest: { status: 'pending', note, requestedAt: new Date() } } }
+            )
+            res.send({ status: 'pending' })
+        }))
+
+        // Admin declines an application (approval goes through the role patch).
+        app.patch('/creator-request/:email/reject', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
+            const result = await usersCollection.updateOne(
+                { email: req.params.email, 'creatorRequest.status': 'pending' },
+                { $set: { 'creatorRequest.status': 'rejected', 'creatorRequest.reviewedAt': new Date() } }
+            )
+            res.send(result)
+        }))
+
         // Role / status management (admin only).
         app.patch('/user/update/:email', verifyToken, verifyRole('admin'), asyncHandler(async (req, res) => {
             const { email } = req.params
-            const user = req.body || {}
-            const result = await usersCollection.updateOne(
-                { email },
-                { $set: { role: user.role ?? 'user', status: user.status ?? 'unblocked' } }
-            )
+            const body = req.body || {}
+            const update = {}
+            if (body.role !== undefined) {
+                if (!['user', 'creator', 'admin'].includes(body.role)) throw httpError(400, 'Invalid role')
+                update.role = body.role
+            }
+            if (body.status !== undefined) {
+                if (!['blocked', 'unblocked'].includes(body.status)) throw httpError(400, 'Invalid status')
+                update.status = body.status
+            }
+            if (!Object.keys(update).length) throw httpError(400, 'Nothing to update')
+            // An admin cannot demote or block themselves (would lock the platform out).
+            if (email === req.dbUser.email && (update.role && update.role !== 'admin' || update.status === 'blocked')) {
+                throw httpError(400, 'You cannot demote or block your own account')
+            }
+            // Granting creator access settles any pending application.
+            const doc = { $set: update }
+            if (update.role === 'creator') doc.$set['creatorRequest.status'] = 'approved'
+            const result = await usersCollection.updateOne({ email }, doc)
             res.send(result)
         }))
 
@@ -598,6 +670,7 @@ async function run() {
             const contest = await contestsCollection.findOne({ _id: toObjectId(contestId, 'contest id') })
             if (!contest) return res.status(404).send({ message: 'Contest not found' })
             if (contest.status !== 'Accepted') throw httpError(400, 'This contest is not open for entry')
+            if (contest.creatorEmail === req.dbUser.email) throw httpError(400, 'You cannot enter a contest you created')
             if (contest.contestResult === 'Declared Winner') throw httpError(400, 'Winner already declared')
             const deadline = toDate(contest.deadline)
             if (deadline && deadline.getTime() < Date.now()) throw httpError(400, 'Entry deadline has passed')
@@ -636,6 +709,7 @@ async function run() {
             const contest = await contestsCollection.findOne({ _id: toObjectId(contestId, 'contest id') })
             if (!contest) return res.status(404).send({ message: 'Contest not found' })
             if (contest.status !== 'Accepted') throw httpError(400, 'This contest is not open for entry')
+            if (contest.creatorEmail === req.dbUser.email) throw httpError(400, 'You cannot enter a contest you created')
             if (contest.contestResult === 'Declared Winner') throw httpError(400, 'Winner already declared')
 
             const entryFee = Number(contest.entryFee) || 0
@@ -762,8 +836,27 @@ async function run() {
             const { email, role } = req.dbUser
             const now = new Date().toISOString()
 
+            const [entries, wins, saved, myPayments] = await Promise.all([
+                paymentsCollection.countDocuments({ participantEmail: email, status: 'Success' }),
+                contestsCollection.find({ winnerEmail: email }).toArray(),
+                savedCollection.countDocuments({ email }),
+                paymentsCollection.find({ participantEmail: email, status: 'Success' }).toArray(),
+            ])
+            const ids = myPayments.filter(p => ObjectId.isValid(p.contestId)).map(p => new ObjectId(p.contestId))
+            const joined = ids.length ? await contestsCollection.find({ _id: { $in: ids } }).toArray() : []
+            const upcoming = joined
+                .filter(c => c.deadline && c.deadline > now && c.contestResult !== 'Declared Winner')
+                .sort((a, b) => a.deadline.localeCompare(b.deadline)).slice(0, 4)
+                .map(c => ({ _id: c._id, contestName: c.contestName, deadline: c.deadline }))
+            const participant = {
+                entries, wins: wins.length, saved,
+                prizeWon: wins.reduce((n, c) => n + (Number(c.prize) || 0), 0),
+                winRate: entries ? Math.round((wins.length / entries) * 100) : 0,
+                upcoming,
+            }
+
             if (role === 'admin') {
-                const [users, creators, contests, pending, accepted, payments, revenueAgg] = await Promise.all([
+                const [users, creators, contests, pending, accepted, payments, revenueAgg, creatorRequests] = await Promise.all([
                     usersCollection.countDocuments(),
                     usersCollection.countDocuments({ role: 'creator' }),
                     contestsCollection.countDocuments(),
@@ -774,8 +867,9 @@ async function run() {
                         { $match: { status: 'Success' } },
                         { $group: { _id: null, total: { $sum: '$entryFee' } } },
                     ]).toArray(),
+                    usersCollection.countDocuments({ 'creatorRequest.status': 'pending' }),
                 ])
-                return res.send({ role, users, creators, contests, pending, accepted, entries: payments, revenue: revenueAgg[0]?.total || 0 })
+                return res.send({ role, users, creators, contests, pending, accepted, creatorRequests, allEntries: payments, revenue: revenueAgg[0]?.total || 0, participant })
             }
 
             if (role === 'creator') {
@@ -789,29 +883,13 @@ async function run() {
                 return res.send({
                     role, total: mine.length, accepted: accepted.length,
                     pending: mine.filter(c => c.status === 'Pending').length,
-                    participants, revenue, awaitingWinner, top,
+                    participants, revenue, awaitingWinner, top, participant,
                 })
             }
 
-            const [entries, wins, saved, myPayments] = await Promise.all([
-                paymentsCollection.countDocuments({ participantEmail: email, status: 'Success' }),
-                contestsCollection.find({ winnerEmail: email }).toArray(),
-                savedCollection.countDocuments({ email }),
-                paymentsCollection.find({ participantEmail: email, status: 'Success' }).toArray(),
-            ])
-            const ids = myPayments.filter(p => ObjectId.isValid(p.contestId)).map(p => new ObjectId(p.contestId))
-            const joined = ids.length ? await contestsCollection.find({ _id: { $in: ids } }).toArray() : []
-            const upcoming = joined
-                .filter(c => c.deadline && c.deadline > now && c.contestResult !== 'Declared Winner')
-                .sort((a, b) => a.deadline.localeCompare(b.deadline)).slice(0, 4)
-                .map(c => ({ _id: c._id, contestName: c.contestName, deadline: c.deadline }))
-            res.send({
-                role, entries, wins: wins.length, saved,
-                prizeWon: wins.reduce((n, c) => n + (Number(c.prize) || 0), 0),
-                winRate: entries ? Math.round((wins.length / entries) * 100) : 0,
-                upcoming,
-            })
+            res.send({ role, ...participant, participant })
         }))
+
 
         // 404 for anything unmatched.
         app.use((req, res) => {
