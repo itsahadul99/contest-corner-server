@@ -113,7 +113,13 @@ const cleanUrls = (value, { max = 3, httpsOnly = false } = {}) => {
 
 // middleware
 const corsOptions = {
-    origin: ['http://localhost:5173', 'https://contest-corner.web.app', 'https://contest-corner.firebaseapp.com'],
+    origin: [
+        'http://localhost:5173',
+        'https://contest-corner.web.app',
+        'https://contest-corner.firebaseapp.com',
+        // Extra allowed origins (comma separated), e.g. a custom domain.
+        ...(process.env.CLIENT_URLS || '').split(',').map(o => o.trim()).filter(Boolean),
+    ],
     credentials: true,
     optionSuccessStatus: 200,
 }
@@ -121,6 +127,11 @@ app.use(cors(corsOptions))
 // Stripe signs the RAW body, so this route must be parsed before express.json().
 app.use('/webhooks/stripe', express.raw({ type: 'application/json' }))
 app.use(express.json())
+
+// Routes are registered inside run() after the DB is reachable. On serverless
+// (Vercel) a cold start can receive a request first, so hold requests until ready.
+let ready = Promise.resolve()
+app.use((req, res, next) => { ready.then(() => next(), next) })
 
 const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.ifklbg0.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0`;
 
@@ -150,20 +161,6 @@ async function run() {
         const payoutsCollection = client.db('contestCornerDB').collection('payouts')
         const notificationsCollection = client.db('contestCornerDB').collection('notifications')
 
-        // Each index in its own try so one failure cannot skip the others.
-        try { await notificationsCollection.createIndex({ email: 1, createdAt: -1 }, { background: true }) } catch (_) { /* exists */ }
-        // Reminders carry a `key` and fire once per user. Only keyed docs are
-        // constrained (a sparse compound index would still index key-less docs).
-        try { await notificationsCollection.dropIndex('email_1_key_1') } catch (_) { /* never created / already dropped */ }
-        try {
-            await notificationsCollection.createIndex(
-                { email: 1, key: 1 },
-                { name: 'email_key_unique', unique: true, partialFilterExpression: { key: { $exists: true } }, background: true }
-            )
-        } catch (_) { /* exists */ }
-        // Auto-expire after 90 days.
-        try { await notificationsCollection.createIndex({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 90, background: true }) } catch (_) { /* exists */ }
-
         // In-app notifications. Best effort: a failure here must never break the
         // action that triggered it, so errors are swallowed (and logged).
         const notify = async (email, { type, title, body = '', link = '', key }) => {
@@ -184,6 +181,24 @@ async function run() {
             await notifyMany(admins.map(a => a.email), payload)
         }
 
+        // Index setup runs in the background (see end of run()). It used to be
+        // awaited before routes were served, adding several DB round trips to every
+        // serverless cold start.
+        const ensureIndexes = async () => {
+        // Each index in its own try so one failure cannot skip the others.
+        try { await notificationsCollection.createIndex({ email: 1, createdAt: -1 }, { background: true }) } catch (_) { /* exists */ }
+        // Reminders carry a `key` and fire once per user. Only keyed docs are
+        // constrained (a sparse compound index would still index key-less docs).
+        try { await notificationsCollection.dropIndex('email_1_key_1') } catch (_) { /* never created / already dropped */ }
+        try {
+            await notificationsCollection.createIndex(
+                { email: 1, key: 1 },
+                { name: 'email_key_unique', unique: true, partialFilterExpression: { key: { $exists: true } }, background: true }
+            )
+        } catch (_) { /* exists */ }
+        // Auto-expire after 90 days.
+        try { await notificationsCollection.createIndex({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 90, background: true }) } catch (_) { /* exists */ }
+
         // Best-effort uniqueness so one user cannot register twice for a
         // contest. Ignored when the index already exists (old duplicate data).
         try {
@@ -201,6 +216,17 @@ async function run() {
         try {
             await savedCollection.createIndex({ email: 1, contestId: 1 }, { unique: true, background: true })
         } catch (_) { /* already present */ }
+        // Query indexes: public endpoints and auth hit these on every request.
+        const idx = (col, spec, opts = {}) => col.createIndex(spec, { background: true, ...opts }).catch(() => { /* exists / conflicting data */ })
+        await Promise.all([
+            idx(usersCollection, { email: 1 }),
+            idx(contestsCollection, { status: 1, participation: -1 }),
+            idx(contestsCollection, { status: 1, contestResult: 1 }),
+            idx(contestsCollection, { creatorEmail: 1 }),
+            idx(contestsCollection, { winnerEmail: 1 }),
+            idx(paymentsCollection, { contestId: 1 }),
+        ])
+        }
 
         // -------------------------------------------------------------------
         // Auth middleware
@@ -397,8 +423,14 @@ async function run() {
         // Contests (public browsing)
         // -------------------------------------------------------------------
 
+        // Public, read-mostly data: let Vercel's edge cache serve it briefly.
+        const edgeCache = (seconds = 30) => (req, res, next) => {
+            res.set('Cache-Control', `public, s-maxage=${seconds}, stale-while-revalidate=300`)
+            next()
+        }
+
         // Public contest listing: only Accepted contests, paginated by tag search.
-        app.get('/contests', asyncHandler(async (req, res) => {
+        app.get('/contests', edgeCache(), asyncHandler(async (req, res) => {
             const value = req.query.value || ''
             const page = Math.max(parseInt(req.query.page) || 0, 0)
             const size = Math.min(Math.max(parseInt(req.query.size) || 9, 1), 50)
@@ -442,7 +474,7 @@ async function run() {
         }))
 
         // Most-participated accepted contests for the public homepage.
-        app.get('/popularContests', asyncHandler(async (req, res) => {
+        app.get('/popularContests', edgeCache(), asyncHandler(async (req, res) => {
             const result = await contestsCollection
                 .find({ status: 'Accepted' })
                 .sort({ participation: -1 })
@@ -467,7 +499,7 @@ async function run() {
         }))
 
         // Latest declared winner (public homepage).
-        app.get('/latestWinner', asyncHandler(async (req, res) => {
+        app.get('/latestWinner', edgeCache(), asyncHandler(async (req, res) => {
             const result = await contestsCollection
                 .find({ status: 'Accepted', contestResult: 'Declared Winner' })
                 .sort({ _id: -1 })
@@ -478,7 +510,7 @@ async function run() {
 
         // Top creators by total participation (public homepage). Grouped per
         // creator so a creator with several accepted contests appears once.
-        app.get('/topCreators', asyncHandler(async (req, res) => {
+        app.get('/topCreators', edgeCache(), asyncHandler(async (req, res) => {
             const result = await contestsCollection
                 .aggregate([
                     { $match: { status: 'Accepted', participation: { $gt: 0 } } },
@@ -498,7 +530,7 @@ async function run() {
         }))
 
         // Public leaderboard grouped by winner email.
-        app.get('/leaderBoard', asyncHandler(async (req, res) => {
+        app.get('/leaderBoard', edgeCache(), asyncHandler(async (req, res) => {
             const result = await contestsCollection.aggregate([
                 { $match: { status: 'Accepted', contestResult: 'Declared Winner' } },
                 { $group: { _id: '$winnerEmail', winCount: { $sum: 1 } } },
@@ -1387,19 +1419,23 @@ async function run() {
             res.status(status).send({ message: err.message || 'Internal server error' })
         })
 
-        // Send a ping to confirm a successful connection
-        await client.db('admin').command({ ping: 1 })
-        console.log('Pinged your deployment. You successfully connected to MongoDB!')
+        // Fire and forget: must not delay the first request.
+        ensureIndexes().catch(err => console.error('index setup failed:', err.message))
     } catch (err) {
         console.error(err)
     }
 }
-run()
+ready = run()
 
 app.get('/', (req, res) => {
     res.send('Hello from Contest Corner server')
 })
 
-app.listen(port, () => {
-    console.log(`Contest Corner server is running on port: ${port}`)
-})
+// Vercel runs the exported app as a serverless function; only listen locally.
+if (!process.env.VERCEL) {
+    app.listen(port, () => {
+        console.log(`Contest Corner server is running on port: ${port}`)
+    })
+}
+
+module.exports = app
